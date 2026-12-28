@@ -99,6 +99,7 @@ fn limited([used, room]: [u64; 2]) -> [u64; 2] {
 }
 
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+static WAS_SHORT: AtomicBool = AtomicBool::new(false);
 /// What was in use and to be had when a frame ended last (0 to be had: nobody knows, or memory was refused a short time ago).
 static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -183,6 +184,9 @@ pub(super) fn look() {
         && super::generate::wanted().is_ok_and(|count| count != 0);
     FG_RESERVE.store(fg, Relaxed);
     let early = memory.is_some_and(|[used, room]| trim_short(TRIM_EARLY.load(Relaxed), used, room, fg, adaptive_trim()));
+    if short || early {
+        WAS_SHORT.store(true, Relaxed);
+    }
     TRIM_EARLY.store(early, Relaxed);
     IS_SHORT.store(short, Relaxed);
     let [used, room] = memory.filter(|_| !refused).unwrap_or_default();
@@ -210,6 +214,7 @@ pub(super) fn again<T>(mut make: impl FnMut() -> windows::core::Result<T>, give:
         return first;
     }
     *REFUSED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + KEPT);
+    WAS_SHORT.store(true, Relaxed);
     IS_SHORT.store(true, Relaxed);
     give();
     let second = make().inspect_err(|_| invalidate_look_cache());
@@ -223,6 +228,11 @@ pub(super) fn again<T>(mut make: impl FnMut() -> windows::core::Result<T>, give:
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
 pub(super) fn short() -> bool {
     IS_SHORT.load(Relaxed)
+}
+
+/// Whether the card's memory has been short (or refused) at any point since the renderer started.
+pub(super) fn was_short() -> bool {
+    WAS_SHORT.load(Relaxed)
 }
 
 /// What is kept for so long with nothing in it is not wanted any more.
@@ -255,6 +265,29 @@ pub(super) fn memory() -> Option<[u64; 3]> {
 pub(super) fn groups() -> Option<[[u64; 2]; 2]> {
     let of = |kind| memory_of(kind).map(|[used, room]| [room, used]);
     Some([of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?, of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?])
+}
+
+/// Whether the card shares the processor's own memory (`UMA`, or DXGI exposes no separate non-local segment).
+/// BIOS-carveout APUs report a non-zero dedicated carveout alongside `non_local_room == 0`.
+pub(super) fn shares_memory(uma: bool, groups: Option<[[u64; 2]; 2]>) -> bool {
+    uma || groups.is_some_and(|[_, [non_local_room, _]]| non_local_room == 0)
+}
+
+pub(super) fn is_uma() -> bool {
+    let uma = get().is_some_and(|card| {
+        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        // SAFETY: a plain query for node 0 into a structure of the size given.
+        unsafe {
+            card.device.CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut arch).cast(),
+                size_of_val(&arch) as u32,
+            )
+        }
+        .is_ok()
+            && arch.UMA.as_bool()
+    });
+    shares_memory(uma, groups())
 }
 
 /// The same in a few words, for the log.
@@ -513,6 +546,16 @@ mod tests {
         assert_eq!([0x744c, 0x73f0].map(of), [Some(Radeon::Rdna3); 2]);
         assert_eq!([0x7550, 0x7590, 0x15bf].map(of), [Some(Radeon::Later); 3]);
         assert_eq!(Radeon::of(0x10de, 0x73df), None);
+    }
+
+    #[test]
+    fn unified_memory_cards_are_detected_with_or_without_a_bios_carveout() {
+        assert!(!shares_memory(false, Some([[7 << 30, 2 << 30], [15 << 30, 1 << 30]])));
+        assert!(!shares_memory(false, None));
+        assert!(shares_memory(true, None));
+        assert!(shares_memory(true, Some([[2 << 30, 1 << 30], [14 << 30, 0]])));
+        // A 2 GiB BIOS UMA carveout where DXGI places all unified memory in LOCAL (`non_local_room == 0`).
+        assert!(shares_memory(false, Some([[8 << 30, 5 << 30], [0, 0]])));
     }
 
     #[test]
