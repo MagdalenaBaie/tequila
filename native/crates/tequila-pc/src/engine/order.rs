@@ -14,9 +14,10 @@
 //!
 //! The engine hands the memory for commands out in the jobs' order: the first one that is not done can always go on, one far behind it waits until those
 //! before it are done. Were every thread in a job it took ahead of its turn, the first one could wait in the ring for them, and they for it. At least
-//! two of the title's five to eight workers therefore always take the oldest job ([`ahead_limit`]). And a job only goes ahead of its turn if it can have
-//! enough of that memory first: else it stands still in the middle of a draw, and may hold what the first one needs ([`super::command_pages`]).
-//! `LARP_PC_ORDER_PAGES=0` leaves that out, as up to 0.8.2-rc2.
+//! two of the title's five to eight workers therefore always take the oldest job ([`ahead_limit`]). On the title's own five threads, where every rank keeps
+//! enough pages of its own to reach list end, a job also goes ahead only if it can borrow as much from the pool first: else it stands still in the middle of
+//! a draw, and may hold what the first one needs ([`super::command_pages`]). On six to eight threads the later in-turn ranks already draw on that pool, so
+//! page lending defaults off there (`LARP_PC_ORDER_PAGES=1` turns it on; `=0` turns it off on five threads as well).
 //!
 //! Whoever records a long job goes before the engine's other threads as long as it does ([`raise`]): the engine's workers stand above its recording
 //! threads, and pushed the lighting's off its processor twelve times a frame.
@@ -248,6 +249,13 @@ struct Waits {
 
 fn tune_enabled(value: Option<&str>) -> bool {
     !value.is_some_and(|s| ["0", "off", "false", "no"].iter().any(|v| s.trim().eq_ignore_ascii_case(v)))
+}
+
+fn pages_lent(five: bool, value: Option<&str>) -> bool {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => tune_enabled(Some(v)),
+        None => five,
+    }
 }
 
 /// Round up on odd pools with room for two FIFO workers. A worker taking the head needs no credit.
@@ -746,14 +754,14 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let phases = super::known(hooks.render_phases.as_ref(), WHAT)?;
     let ring = &phases.ring;
     let on = std::env::var("LARP_PC_JOB_ORDER").map_or(true, |v| v.trim() != "0");
-    let lends = on && tune_enabled(std::env::var("LARP_PC_ORDER_PAGES").ok().as_deref());
+    let beside = beside::get();
+    let five = beside.is_none() && !super::threads::expanded();
+    let lends = on && pages_lent(five, std::env::var("LARP_PC_ORDER_PAGES").ok().as_deref());
     // SAFETY: by contract.
     let pages = if lends { unsafe { Pages::find(base) } } else { None };
     // (Without its pages no job goes ahead, unless that was asked for.)
     let on = on && (pages.is_some() || !lends);
     let mut take = ring.take;
-    let beside = beside::get();
-    let five = beside.is_none() && !super::threads::expanded();
     let asked = ["LARP_PC_ORDER_TUNE", "LARP_PC_ORDER_LONG_US"].map(|name| std::env::var(name).ok());
     let (tune, long) = usual(five, asked[0].as_deref(), asked[1].as_deref());
     let tune = on && tune;
@@ -1319,6 +1327,49 @@ mod tests {
                 assert_eq!(command_pages::tests::pool(ring.state.pages.as_ref().unwrap()), if pool == 44 { 20 } else { 23 });
             }
         }
+    }
+
+    #[test]
+    fn command_page_lending_defaults_to_five_threads_and_honours_overrides() {
+        // 5 private workers vs 6..8 lending workers and 8 sync workers (`expanded == true`).
+        let cases = [
+            (5u32, false, false, true),
+            (6, true, false, false),
+            (7, true, false, false),
+            (8, true, false, false),
+            (8, false, true, false),
+        ];
+        for (workers, has_beside, expanded, expected_five) in cases {
+            let five = !has_beside && !expanded;
+            assert_eq!(five, expected_five, "workers={workers}");
+            for unset in [None, Some(""), Some("   ")] {
+                assert_eq!(pages_lent(five, unset), expected_five, "workers={workers}, unset={unset:?}");
+            }
+            for on in ["1", " true ", "ON", "yes"] {
+                assert!(pages_lent(five, Some(on)), "workers={workers}, on={on}");
+            }
+            for off in ["0", " No ", "OFF", "False"] {
+                assert!(!pages_lent(five, Some(off)), "workers={workers}, off={off}");
+            }
+        }
+
+        // On 7 threads (largest = 43, pool = 46 -> 22 pages per loan), default `pages_lent = false` lets all 4
+        // ready long jobs promote without exhausting the 46-page pool that ranks 3..6 rely on in turn.
+        let b = beside::tests::fake(0, vec![]);
+        let mut default_seven = Ring::with_workers(120, true, true, 7);
+        default_seven.state.beside = Some(b);
+        if pages_lent(false, None) {
+            default_seven.state.pages = Some(command_pages::tests::pages(46, 43));
+        }
+        default_seven.queue(&[Some(10), Some(12), Some(13), Some(25), Some(14), Some(78), Some(1), None]);
+        default_seven.takes(&[(1, 11_800), (78, 9_000), (14, 5_200), (25, 4_300)]);
+        let promoted: Vec<_> = (0..4).map(|_| default_seven.take().1.unwrap()).collect();
+        assert_eq!(promoted.iter().map(|t| (t.kind, t.ahead, t.lent.is_some())).collect::<Vec<_>>(), [
+            (1, true, false),
+            (78, true, false),
+            (14, true, false),
+            (25, true, false),
+        ]);
     }
 
     #[test]
