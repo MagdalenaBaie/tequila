@@ -164,6 +164,16 @@ pub(super) fn opt2() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RECORDER_OPT2"))
 }
 
+#[inline]
+fn prefetch_views_word(value: Option<&str>) -> bool {
+    super::dlss_inputs::unless_off(value)
+}
+
+#[inline]
+fn is_non_persistent_view_record(record: u64, persistent: u64) -> bool {
+    record != 0 && record.wrapping_sub(persistent) / 32 >= u64::from(TITLE)
+}
+
 const GI_RESOLVE: u64 = 0x34fb_51b8_a031_2e82;
 
 /// Only these verified DXIL binaries have been checked for the unconditional bounds test ahead of *all* stores.
@@ -260,7 +270,7 @@ pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
 }
 
 /// Appends the context's records after any earlier messages. As safe as [`waiting`].
-unsafe fn append_waiting(b: usize, said: &mut Vec<Said>) {
+pub(super) unsafe fn append_waiting(b: usize, said: &mut Vec<Said>) {
     // SAFETY: the caller's; groups and records as the engine wrote them ([`block`]).
     unsafe {
         let groups = get::<u32>(b + block::GROUP_COUNT);
@@ -351,6 +361,7 @@ pub(crate) struct Renderer {
     single_decode: bool,
     clear_scratch: bool,
     copy_overwrite: bool,
+    prefetch_views: bool,
     pub(crate) lists: Arc<dyn Lists>,
     pub(crate) ends: Ends,
     uploads: Uploads,
@@ -534,6 +545,7 @@ impl Renderer {
             single_decode: fast_lookup && super::dlss_inputs::says("LARP_PC_REC_SINGLE_DECODE"),
             clear_scratch: super::dlss_inputs::says("LARP_PC_RENDER_CLEAR_SCRATCH"),
             copy_overwrite: super::dlss_inputs::says("LARP_PC_RENDER_COPY_OVERWRITE"),
+            prefetch_views: prefetch_views_word(std::env::var("LARP_PC_PREFETCH_VIEWS").ok().as_deref()),
             lists,
             ends: Ends::default(),
             counts: Counts::default(),
@@ -3264,9 +3276,15 @@ impl Recorder {
                 }
             }
             let (counts, mut lines) = layout.lines();
+            let persistent = if r.prefetch_views { self.views_base.unwrap_or_else(|| get(r.engine.views)) } else { 0 };
             for (kind, count) in counts.into_iter().enumerate() {
                 for line in lines.by_ref().take(count) {
                     let record = r.engine.record(self.ctx, pipe, kind, line);
+                    // Transient draw-local records are decoded later one by one; prefetch them together while walking the layout.
+                    #[cfg(target_arch = "x86_64")]
+                    if r.prefetch_views && is_non_persistent_view_record(record, persistent) {
+                        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(record as *const i8);
+                    }
                     if let Some(c) = t.cells.get_mut(line.entry as usize) {
                         c.record = record;
                         c.known = false;
@@ -4457,4 +4475,21 @@ fn reused_barrier_storage_keeps_inbox_before_context_and_drains_once() {
         assert!(storage.is_empty());
         assert_eq!(storage.capacity(), capacity);
     }
+}
+
+#[test]
+fn prefetch_views_identifies_only_non_null_transient_records_and_honors_switch() {
+    assert!(prefetch_views_word(None));
+    assert!(prefetch_views_word(Some("1")));
+    assert!(prefetch_views_word(Some("on")));
+    assert!(!prefetch_views_word(Some("0")));
+    assert!(!prefetch_views_word(Some("off")));
+    assert!(!prefetch_views_word(Some("false")));
+
+    let base = 0x2_0000_0000u64;
+    assert!(!is_non_persistent_view_record(0, base));
+    assert!(!is_non_persistent_view_record(base, base));
+    assert!(!is_non_persistent_view_record(base + 32 * u64::from(TITLE - 1) + 31, base));
+    assert!(is_non_persistent_view_record(base + 32 * u64::from(TITLE), base));
+    assert!(is_non_persistent_view_record(base.wrapping_sub(32), base));
 }
