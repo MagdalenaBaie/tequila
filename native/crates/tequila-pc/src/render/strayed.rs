@@ -27,6 +27,13 @@ pub(crate) fn bytes() -> u64 {
     BYTES.load(Relaxed)
 }
 
+/// Memory of the card was freed at once: counts against what stood outside until the counter is read again.
+pub(crate) fn freed(bytes: u64) {
+    if bytes != 0 {
+        let _ = BYTES.fetch_update(Relaxed, Relaxed, |was| Some(was.saturating_sub(bytes)));
+    }
+}
+
 /// Looks at it from now on, on a thread of its own: Windows takes its time with its counters. (Wine has none of them.)
 pub(super) fn begin(card: LUID) {
     static BEGUN: Once = Once::new();
@@ -114,6 +121,15 @@ mod tests {
         let mut usual = None;
         let seen = [(1748, 1720), (1717, 1689), (2607, 1745), (1773, 1745)].map(|(shared, beside)| outside(shared, beside, &mut usual));
         assert_eq!(seen, [0, 0, 834, 0]);
+    }
+
+    #[test]
+    fn freed_vram_reduces_stale_outside_bytes_until_next_sample() {
+        BYTES.store(191 << 20, Relaxed);
+        freed(64 << 20);
+        assert_eq!(bytes(), 127 << 20);
+        freed(1024 << 20);
+        assert_eq!(bytes(), 0);
     }
 
     #[test]

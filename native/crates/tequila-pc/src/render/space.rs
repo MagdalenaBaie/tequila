@@ -191,6 +191,7 @@ const LOOKED: Duration = Duration::from_millis(50);
 struct LocalRoom {
     on: bool,
     looked: Mutex<Option<Instant>>,
+    invalid: AtomicBool,
     /// In use and to be had (0: nobody knows, or it is no small card), and the bytes of our heaps on the card, all as of then.
     used: AtomicU64,
     room: AtomicU64,
@@ -199,7 +200,12 @@ struct LocalRoom {
 
 impl LocalRoom {
     fn new(on: bool) -> Self {
-        Self { on, looked: Mutex::new(None), used: AtomicU64::new(0), room: AtomicU64::new(0), local: AtomicU64::new(0) }
+        Self { on, looked: Mutex::new(None), invalid: AtomicBool::new(false), used: AtomicU64::new(0), room: AtomicU64::new(0), local: AtomicU64::new(0) }
+    }
+
+    fn invalidate(&self) {
+        self.room.store(0, Relaxed);
+        self.invalid.store(true, Relaxed);
     }
 
     /// Once a frame, with none of the space's locks: `ask` is a question to the driver. `local`: the bytes of our heaps on the card.
@@ -213,7 +219,7 @@ impl LocalRoom {
             return;
         }
         let mut looked = self.looked.lock().unwrap_or_else(|e| e.into_inner());
-        if looked.is_some_and(|at| now.duration_since(at) < LOOKED) {
+        if !self.invalid.swap(false, Relaxed) && looked.is_some_and(|at| now.duration_since(at) < LOOKED) {
             return;
         }
         *looked = Some(now);
@@ -806,6 +812,12 @@ pub(super) struct IdleBuildBuffer {
     pub(super) returned: Instant,
 }
 
+/// Callback that drains completed lists (and optionally waiting render targets) before buffer tiles spill or short addresses run dry.
+pub(crate) type SpaceRoom = dyn Fn(bool) -> Result<(), [usize; 2]> + Send + Sync;
+
+/// Retired buffer granules from which a mid-frame reset drains before growing heaps (`64 MiB`).
+const MANY_LEAVING: u64 = (64 << 20) / GRANULE;
+
 /// See the module.
 pub(crate) struct Space {
     reaper: Option<Arc<Reaper>>,
@@ -827,6 +839,10 @@ pub(crate) struct Space {
     shown: Box<[OnceLock<Shown>]>,
     backing: Mutex<Backing>,
     copied_granules: AtomicUsize,
+    leaving: AtomicU64,
+    reset_frame: AtomicU64,
+    room: OnceLock<Box<SpaceRoom>>,
+    in_vain: Mutex<Option<u64>>,
     mapper: Arc<Mapper>,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
@@ -1067,6 +1083,10 @@ impl Space {
             shown: (0..SHOWS).map(|_| OnceLock::new()).collect(),
             backing: Mutex::new(Backing { second, ..Backing::default() }),
             copied_granules: AtomicUsize::new(0),
+            leaving: AtomicU64::new(0),
+            reset_frame: AtomicU64::new(u64::MAX),
+            room: OnceLock::new(),
+            in_vain: Mutex::default(),
             mapper: Mapper::new(device)?,
             worker: AtomicBool::new(false),
             called: Condvar::new(),
@@ -1688,6 +1708,9 @@ impl Space {
         if self.backed(address, len) {
             return Ok(());
         }
+        if self.should_make_room() {
+            self.try_make_room(true);
+        }
         self.back_locked(&mut self.lock(), address, len, false)
     }
 
@@ -1695,6 +1718,9 @@ impl Space {
     /// is let go. `Ok(true)`: some of them were the title's own memory shown in place, and are the card's now, elsewhere: whatever names them by the
     /// card's address has to be told.
     pub(crate) fn hold(&self, address: u64, len: u64) -> Result<bool, String> {
+        if self.should_make_room() {
+            self.try_make_room(true);
+        }
         let mut b = self.lock();
         let shown = Self::holds(address, len) && len <= STEP && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0);
         // Something else may lie in the same 64 KiB that needs the title's memory there, or was given it because of such a one. What was only named by
@@ -1850,6 +1876,100 @@ impl Space {
             if held.users == 0 {
                 held.leaving += 1;
                 b.leaving.push_back((frame, g));
+                self.leaving.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    /// Who makes room when a frame reset lets go of many buffers at once. (Once.)
+    pub(crate) fn on_want_of_room(&self, make: Box<SpaceRoom>) {
+        let _ = self.room.set(make);
+    }
+
+    /// Marks the current frame as a target reset (`pictures anew`), so retired frame buffers return before replacements spill.
+    pub(crate) fn note_reset(&self) {
+        self.reset_frame.store(self.frame.load(Relaxed), Relaxed);
+    }
+
+    /// Granules waiting in `leaving` for completed lists.
+    pub(crate) fn leaving_granules(&self) -> u64 {
+        self.leaving.load(Relaxed)
+    }
+
+    /// Retires every unheld granule immediately once the caller has proven all begun command lists are complete on the card.
+    pub(crate) fn reclaim_still(&self) {
+        let now = self.frame.load(Relaxed);
+        let mut b = self.lock();
+        self.retire_leaving(&mut b, now, true);
+        self.local_room.invalidate();
+    }
+
+    /// Updates `local_room` right after a mid-frame reset freed targets or buffer heaps.
+    pub(crate) fn refresh_local_room(&self) {
+        self.local_room.invalidate();
+        self.local_room.look(Instant::now(), capacity(), self.bytes_on_card(), || {
+            card::memory_used().filter(|_| super::strayed::bytes() < super::strayed::WORTH_A_WORD)
+        });
+    }
+
+    fn should_make_room(&self) -> bool {
+        if self.room.get().is_none() {
+            return false;
+        }
+        let leaving = self.leaving.load(Relaxed);
+        if leaving >= MANY_LEAVING {
+            return true;
+        }
+        let resetting = self.reset_frame.load(Relaxed) == self.frame.load(Relaxed);
+        if resetting && leaving != 0 {
+            return true;
+        }
+        (resetting || leaving != 0 && self.pressure() == Pressure::Tight) && self.lock().free.is_empty()
+    }
+
+    fn try_make_room(&self, with_textures: bool) -> bool {
+        let Some(room) = self.room.get() else { return false };
+        let mut in_vain = self.in_vain.lock().unwrap_or_else(|e| e.into_inner());
+        let frame = Some(self.frame.load(Relaxed));
+        if *in_vain == frame {
+            return false;
+        }
+        match room(with_textures) {
+            Ok(()) => true,
+            Err(_) => {
+                *in_vain = frame;
+                false
+            }
+        }
+    }
+
+    fn retire_leaving(&self, b: &mut Backing, now: u64, all_done: bool) {
+        while let Some(&(since, g)) = b.leaving.front()
+            && (all_done || since + FRAMES <= now)
+        {
+            b.leaving.pop_front();
+            self.leaving.fetch_sub(1, Relaxed);
+            // (Held again since: it leaves another time.)
+            let Some(held) = b.held.get_mut(&g) else { continue };
+            held.leaving -= 1;
+            if held.users != 0 || held.leaving != 0 {
+                continue;
+            }
+            b.held.remove(&g);
+            if !b.meant.contains_key(&g) && b.return_tile(g, now) {
+                // Its old place in the window still shows the tile until the address is used again: nothing reads there.
+                self.set_granule(g, Tile(0));
+                self.set_also_before(g, false);
+                self.forget_copy(b, g);
+                self.copied_granules.store(b.copied.len(), Release);
+                if let Some(second) = &mut b.second {
+                    if let Some(p) = self.part(g / PER) {
+                        p.second[(g % PER) as usize].store(0, Release);
+                    }
+                    let gone = second.forget(g);
+                    self.counts.second.fetch_sub(gone, Relaxed);
+                }
+                self.counts.given_back.fetch_add(GRANULE, Relaxed);
             }
         }
     }
@@ -1884,33 +2004,7 @@ impl Space {
         });
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut b = self.lock();
-        while let Some(&(since, g)) = b.leaving.front()
-            && since + FRAMES <= now
-        {
-            b.leaving.pop_front();
-            // (Held again since: it leaves another time.)
-            let Some(held) = b.held.get_mut(&g) else { continue };
-            held.leaving -= 1;
-            if held.users != 0 || held.leaving != 0 {
-                continue;
-            }
-            b.held.remove(&g);
-            if !b.meant.contains_key(&g) && b.return_tile(g, now) {
-                // Its old place in the window still shows the tile until the address is used again: nothing reads there.
-                self.set_granule(g, Tile(0));
-                self.set_also_before(g, false);
-                self.forget_copy(&mut b, g);
-                self.copied_granules.store(b.copied.len(), Release);
-                if let Some(second) = &mut b.second {
-                    if let Some(p) = self.part(g / PER) {
-                        p.second[(g % PER) as usize].store(0, Release);
-                    }
-                    let gone = second.forget(g);
-                    self.counts.second.fetch_sub(gone, Relaxed);
-                }
-                self.counts.given_back.fetch_add(GRANULE, Relaxed);
-            }
-        }
+        self.retire_leaving(&mut b, now, false);
         let mut reserve = Reserve::current(self.stock_pressure());
         // Do not dismantle the worker's startup stock while it is still preparing the first world.
         if reserve.immediate && now < 150 && self.worker.load(Acquire) && !super::frames::world_drawn() && limit::pressure() != Pressure::Tight {
@@ -2484,22 +2578,41 @@ impl Space {
         if let Some(n) = alone.map(|a| a.load(Acquire)).filter(|&n| n != 0) {
             return Some(self.second_from + u64::from(n - 1) * GRANULE + address % GRANULE);
         }
-        let mut b = self.lock();
-        let b = &mut *b;
-        let second = b.second.as_mut()?;
-        let (from, window) = (second.from, second.from / STEP);
+        let mut guard = self.lock();
+        let n = loop {
+            let b = &mut *guard;
+            let second = b.second.as_mut()?;
+            let (from, window) = (second.from, second.from / STEP);
+            if let Some(&n) = second.of.get(&(first, count)) {
+                if let Some(a) = alone {
+                    a.store(n + 1, Release);
+                }
+                return Some(from + u64::from(n) * GRANULE + address % GRANULE);
+            }
+            self.window(window).ok()?;
+            if let Some(n) = second.name(first, count) {
+                break n;
+            }
+            if b.leaving.is_empty() {
+                return None;
+            }
+            drop(guard);
+            if !self.try_make_room(false) {
+                return None;
+            }
+            guard = self.lock();
+        };
+        let b = &mut *guard;
+        let (from, window) = {
+            let second = b.second.as_ref()?;
+            (second.from, second.from / STEP)
+        };
         let place = |n: u32| Some(from + u64::from(n) * GRANULE + address % GRANULE);
         let known = |n: u32| {
             if let Some(a) = alone {
                 a.store(n + 1, Release);
             }
         };
-        if let Some(&n) = second.of.get(&(first, count)) {
-            known(n);
-            return place(n);
-        }
-        self.window(window).ok()?;
-        let n = second.name(first, count)?;
         let mut runs = Vec::new();
         for (k, g) in (first..first + u64::from(count)).enumerate() {
             // (Without memory yet: it is shown here too as soon as it has some.)
@@ -4932,5 +5045,54 @@ mod tests {
         let shifted = split_window_runs(start, 2, 3, 11);
         assert_eq!(shifted.len(), 1);
         assert_eq!((shifted[0].window, shifted[0].to, shifted[0].from, shifted[0].tiles, shifted[0].heap), (boundary / STEP, 0, 0, 3, 11));
+    }
+
+    #[test]
+    fn frame_reset_reclaims_leaving_tiles_and_short_addresses_in_same_frame() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("the space"));
+        // Cap the short-address range to two granules so exhausting it without advancing frames requires instant retirement.
+        {
+            let mut b = space.lock();
+            if let Some(second) = &mut b.second {
+                second.free = ShortRanges::new(2);
+            }
+        }
+        let weak = Arc::downgrade(&space);
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = calls.clone();
+        space.on_want_of_room(Box::new(move |_| {
+            seen.fetch_add(1, Relaxed);
+            if let Some(s) = weak.upgrade() {
+                s.reclaim_still();
+            }
+            Ok(())
+        }));
+
+        let a = 0x1_0000_0000u64;
+        let b_addr = 0x1_0001_0000u64;
+        let c_addr = 0x1_0002_0000u64;
+        space.hold(a, GRANULE).expect("held a");
+        space.hold(b_addr, GRANULE).expect("held b");
+        assert!(space.short(a, 256).is_some());
+        assert!(space.short(b_addr, 256).is_some());
+        let heaps_before = space.counts.heaps.load(Relaxed);
+
+        // Simulate an in-game upscaler reset retiring old frame buffers and immediately creating replacements in the same frame.
+        space.note_reset();
+        space.let_go(a, GRANULE);
+        space.let_go(b_addr, GRANULE);
+        assert_eq!(space.leaving_granules(), 2);
+
+        // Creating the replacement buffer in the same frame must reclaim the leaving tiles without allocating a new heap or spilling,
+        // and the new buffer must immediately obtain a recycled < 1 GiB short address (`no_second == 0`).
+        space.hold(c_addr, GRANULE).expect("held c");
+        assert_eq!(space.leaving_granules(), 0);
+        assert!(calls.load(Relaxed) >= 1);
+        assert_eq!(space.counts.heaps.load(Relaxed), heaps_before);
+        assert_eq!(space.counts.spilled.load(Relaxed), 0);
+        assert!(space.short(c_addr, 256).is_some());
+        assert_eq!(space.counts.no_second.load(Relaxed), 0);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

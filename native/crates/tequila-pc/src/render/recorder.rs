@@ -481,13 +481,37 @@ impl Renderer {
         }));
         let of = Arc::downgrade(&views);
         textures.on_outlived(Box::new(move |these| of.upgrade().map_or(0, |views| views.outlived(these))));
-        let (of, all) = (Arc::downgrade(&views), lists.clone());
+        let (of, space_for_tex, all) = (Arc::downgrade(&views), Arc::downgrade(&space), lists.clone());
         textures.on_want_of_room(Box::new(move |these| {
-            all.still(&mut || {
+            let done = all.still(&mut || {
                 if let Some(views) = of.upgrade() {
                     views.let_go_of(these);
                 }
-            })
+                if let Some(space) = space_for_tex.upgrade() {
+                    space.note_reset();
+                    space.reclaim_still();
+                }
+            });
+            if done.is_ok() && let Some(space) = space_for_tex.upgrade() {
+                space.refresh_local_room();
+            }
+            done
+        }));
+        let (tex_for_space, space_weak, all) = (Arc::downgrade(&textures), Arc::downgrade(&space), lists.clone());
+        space.on_want_of_room(Box::new(move |with_textures| {
+            if with_textures
+                && let Some(textures) = tex_for_space.upgrade()
+                && textures.waiting_bytes() != 0
+                && !textures.make_room_all()
+            {
+                return Err([0, 1]);
+            }
+            let Some(space) = space_weak.upgrade() else { return Ok(()) };
+            if space.leaving_granules() != 0 {
+                all.still(&mut || space.reclaim_still())?;
+                space.refresh_local_room();
+            }
+            Ok(())
         }));
         let rays = Rays::new(device, space.mapper())?;
         let of = Arc::downgrade(&views);

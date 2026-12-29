@@ -1162,6 +1162,8 @@ pub(crate) struct Counts {
     said: Mutex<[u64; 5]>,
     /// Bytes given up so far.
     given_up: AtomicU64,
+    /// Bytes freed mid-frame by [`Textures::make_room_at`] since the last [`Textures::tell_of_many`].
+    freed_now: AtomicU64,
     /// Bytes made and given up until the frame before.
     before: [AtomicU64; 2],
 }
@@ -1976,22 +1978,35 @@ impl Textures {
             return;
         }
         let enough = waiting_limit(self.enough.load(Relaxed), limit::pressure(), limit::trims().targets);
-        self.make_room_at(enough);
+        let _ = self.make_room_at(enough);
+    }
+
+    /// Bytes given up and still waiting for completed lists before their memory returns.
+    pub(crate) fn waiting_bytes(&self) -> u64 {
+        self.waiting.load(Relaxed)
+    }
+
+    /// Drains every waiting retired target before new frame buffers are placed under tight room.
+    pub(crate) fn make_room_all(&self) -> bool {
+        self.waiting.load(Relaxed) == 0 || self.make_room_at(1)
     }
 
     /// Renderer installs Submission::still here. It requires every begun list to be through and excludes new recordings
     /// while the views are detached. Submission::through on a retirement timestamp alone would not protect later view lookups.
-    fn make_room_at(&self, enough: u64) {
+    fn make_room_at(&self, enough: u64) -> bool {
         let much = || self.waiting.load(Relaxed) >= enough;
         if !much() {
-            return;
+            return true;
         }
-        let Some(room) = self.room.get() else { return };
+        let Some(room) = self.room.get() else { return false };
         let mut in_vain = self.in_vain.lock().unwrap_or_else(|e| e.into_inner());
         let frame = Some(self.frame.load(Relaxed));
         // (Another thread may have made room meanwhile, or waited in vain.)
-        if !much() || *in_vain == frame {
-            return;
+        if !much() {
+            return true;
+        }
+        if *in_vain == frame {
+            return false;
         }
         let these: HashSet<u32> = self.gone.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|g| g.tex.id).collect();
         let began = Instant::now();
@@ -2003,7 +2018,7 @@ impl Textures {
                 "PC renderer: pictures anew: {} given up wait for their frames: {unsent} lists were not sent, the card had {sent}, after {after:.1} ms",
                 these.len()
             );
-            return;
+            return false;
         }
         let (mut went, mut held, mut bytes) = (Vec::new(), 0, 0);
         {
@@ -2046,15 +2061,24 @@ impl Textures {
                 gone.extend(previous.into_iter().filter_map(keep));
             }
         }
+        let idle: Vec<Arc<Twins>> = std::mem::take(&mut *self.idle.lock().unwrap_or_else(|e| e.into_inner())).into_iter().map(|(_, t)| t).collect();
+        let twin_bytes: u64 = idle.iter().map(|t| t.bytes).sum();
         let count = went.len();
         // (Released outside the lock.)
-        drop(went);
+        drop((went, idle));
+        let total = bytes + twin_bytes;
+        if total != 0 {
+            self.counts.freed_now.fetch_add(total, Relaxed);
+            super::strayed::freed(total);
+            card::invalidate_look_cache();
+        }
         tracing::info!(
             "PC renderer: pictures anew: {count} given up went before others are made, {} MiB (and {} are held), after {after:.1} + {:.1} ms",
-            bytes >> 20,
+            total >> 20,
             held >> 20,
             began.elapsed().as_secs_f32() * 1e3 - after
         );
+        true
     }
 
     /// The texture of an object, if it has one.
@@ -2207,7 +2231,7 @@ impl Textures {
         let c = &self.counts;
         let [made, given_up] = [&c.bytes, &c.given_up].map(|n| n.load(Relaxed));
         let [made, given_up] = [made - c.before[0].swap(made, Relaxed), given_up - c.before[1].swap(given_up, Relaxed)].map(|n| n >> 20);
-        let freed = freed >> 20;
+        let freed = (freed + c.freed_now.swap(0, Relaxed)) >> 20;
         if made.max(given_up).max(freed) >= MANY {
             let memory = super::card::memory().map(super::card::memory_line).unwrap_or_default();
             tracing::info!("PC renderer: pictures anew in frame {}: {made} MiB made, {given_up} given up, {freed} freed; {memory}", self.frame.load(Relaxed));
