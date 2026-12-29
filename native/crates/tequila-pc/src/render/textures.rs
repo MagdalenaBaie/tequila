@@ -755,8 +755,8 @@ struct Copies {
 }
 
 impl Copies {
-    fn budget(pressure: Pressure, short: bool) -> u64 {
-        if short { 0 } else if pressure == Pressure::Normal { 8 << 20 } else { 2 << 20 }
+    fn budget(pressure: Pressure, full: bool) -> u64 {
+        if full { 0 } else if pressure == Pressure::Normal { 8 << 20 } else { 2 << 20 }
     }
 
     fn new(device: ID3D12Device10, share_casts: bool) -> Option<Self> {
@@ -765,7 +765,7 @@ impl Copies {
         let (requests, receive) = sync_channel::<(D3D12_RESOURCE_DESC1, u64)>(16);
         let (pool, count) = (ready.clone(), made.clone());
         let work = move || {
-            let budget = || Self::budget(limit::pressure(), card::short());
+            let budget = || Self::budget(limit::pressure(), limit::copies_full());
             let mut held = 0;
             loop {
                 let request = if held == 0 {
@@ -827,7 +827,7 @@ impl Copies {
     }
 
     fn request(&self, desc: D3D12_RESOURCE_DESC1, bytes: u64) {
-        if (1..=1 << 20).contains(&bytes) && !card::short() && let Some(send) = &self.requests {
+        if (1..=1 << 20).contains(&bytes) && !limit::copies_full() && let Some(send) = &self.requests {
             // A full queue loses only a prediction. The recorder never waits for the worker.
             let _ = send.try_send((desc, bytes));
         }

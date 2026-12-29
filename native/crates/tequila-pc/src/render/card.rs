@@ -99,6 +99,7 @@ fn limited([used, room]: [u64; 2]) -> [u64; 2] {
 }
 
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+static IS_REFUSED: AtomicBool = AtomicBool::new(false);
 /// What was in use and to be had when a frame ended last (0 to be had: nobody knows, or memory was refused a short time ago).
 static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -176,7 +177,17 @@ pub(super) fn look() {
     let cache = *CACHE.get_or_init(|| super::dlss_inputs::says("LARP_PC_CARD_POLL_CACHE"));
     // Apply changes to the player's limit and run the pressure and RR policies every frame, even on a cache hit.
     let memory = LOOK_CACHE.poll(Instant::now(), cache, || memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)).map(limited);
-    let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until);
+    let refused = {
+        let guard = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+        let active = guard.is_some_and(|until| Instant::now() < until);
+        IS_REFUSED.store(active, Relaxed);
+        let valid = memory.filter(|_| !active);
+        let [used, room] = valid.unwrap_or_default();
+        SEEN[0].store(used, Relaxed);
+        SEEN[1].store(room, Relaxed);
+        super::limit::note_memory(valid);
+        active
+    };
     let short = refused || memory.is_some_and(|[used, room]| trim_short(false, used, room, false, false));
     static RAISE: OnceLock<bool> = OnceLock::new();
     let fg = *RAISE.get_or_init(|| super::dlss_inputs::says("LARP_PC_FG_VRAM_RESERVE"))
@@ -185,9 +196,6 @@ pub(super) fn look() {
     let early = memory.is_some_and(|[used, room]| trim_short(TRIM_EARLY.load(Relaxed), used, room, fg, adaptive_trim()));
     TRIM_EARLY.store(early, Relaxed);
     IS_SHORT.store(short, Relaxed);
-    let [used, room] = memory.filter(|_| !refused).unwrap_or_default();
-    SEEN[0].store(used, Relaxed);
-    SEEN[1].store(room, Relaxed);
     super::rr::has_room(memory.map_or(0, |[_, room]| room), short);
 }
 
@@ -209,7 +217,14 @@ pub(super) fn again<T>(mut make: impl FnMut() -> windows::core::Result<T>, give:
     if !on() {
         return first;
     }
-    *REFUSED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + KEPT);
+    {
+        let mut guard = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(Instant::now() + KEPT);
+        IS_REFUSED.store(true, Relaxed);
+        SEEN[0].store(0, Relaxed);
+        SEEN[1].store(0, Relaxed);
+    }
+    super::limit::note_memory(None);
     IS_SHORT.store(true, Relaxed);
     give();
     let second = make().inspect_err(|_| invalidate_look_cache());
@@ -225,8 +240,13 @@ pub(super) fn short() -> bool {
     IS_SHORT.load(Relaxed)
 }
 
+/// Whether a D3D12 allocation was refused within the last [`KEPT`].
+pub(super) fn refused() -> bool {
+    IS_REFUSED.load(Relaxed)
+}
+
 /// What is kept for so long with nothing in it is not wanted any more.
-const KEPT: Duration = Duration::from_secs(5);
+pub(super) const KEPT: Duration = Duration::from_secs(5);
 
 /// Whether memory nothing has been in since then goes back to the card. (By the clock and not by frames alone: those are longest when there is not
 /// enough memory.)

@@ -1613,7 +1613,7 @@ impl Files {
     /// Textures nobody shows go when the card has no room for them.
     fn trim(&self) {
         let (budget, pressure) = self.card.budget();
-        pressure.publish();
+        pressure.publish_sample(budget);
         if let Some((room, used)) = budget {
             self.card.fetch_back(super::strayed::bytes(), used, room);
         }

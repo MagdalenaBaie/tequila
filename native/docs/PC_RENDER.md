@@ -386,6 +386,13 @@ only samples them, and they are far more than anything else. As soon as there is
 gives its textures back and they come again into the card. 2 GiB of the PC's memory stay free. The log's line of the files' textures ends with
 "N MiB of heaps beside the card". What it costs in frames is not measured.
 
+The engine's buffers (`space.rs`, `LocalRoom`, `Placement`) stay on a card of 8 GiB or less while it has room that is safe to take: more is left after
+the new heap (counting heaps made since the last 50 ms DXGI look) than the card lost within five seconds at the most in the last minute (`limit.rs`,
+`Falls`: between 384 and 768 MiB, 768 while loading and for 15 seconds after the world settles, and 512 MiB on a raised 6 GB card), and neither a D3D12
+commit nor a local buffer heap was refused (`card::refused`, `Space`). While short (`< 768 MiB` left) without being full, `pc-memory` and the 2 MiB
+reserve of copy destinations (`textures.rs`, `Copies`) continue preparing ahead so allocations do not stall recording threads.
+`LARP_PC_SPACE_SPILL_UNDER_MB` sets a fixed margin in MiB (`0`: never spill unless refused); `LARP_PC_LOW_VRAM_OPT=0` restores cache-pressure placement.
+
 ## Views
 
 `views.rs`. The engine names a view by its number in one heap of its own; slot `n` of the card's heap is view `n`, written when the engine writes
