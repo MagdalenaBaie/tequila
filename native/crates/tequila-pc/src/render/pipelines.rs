@@ -1041,14 +1041,14 @@ impl Pipelines {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let recipe = s.recipe(of, quad)?.1;
-        recipe.with_code(&s.device, &s.pack, Some(compiled), |_, _, name, _| Ok((recipe.missing(name, compiled, s.finished.get(), s.broken.get()), name)))
+        recipe.with_code(s, Some(compiled), |_, _, name, _, _| Ok((recipe.missing(name, compiled, s.finished.get(), s.broken.get()), name)))
     }
 
     /// The name a pipeline is kept under.
     #[cfg(test)]
     pub(super) fn missing_name(&self, of: &Pipeline) -> Name {
         let recipe = self.shared.recipe(of, false).unwrap().1;
-        recipe.with_code(&self.shared.device, &self.shared.pack, None, |_, _, name, _| Ok(name)).unwrap()
+        recipe.with_code(&self.shared, None, |_, _, name, _, _| Ok(name)).unwrap()
     }
 
     /// What the driver has to do for a pipeline whose programs are new to it, in milliseconds of a thread: by how long their code is. (From 1,500 of
@@ -1753,10 +1753,18 @@ pub(super) enum Missing {
 /// The pack and device are fixed for a scan. No graphics states or driver
 /// objects are copied into the pair cache. A quad without a pixel shader has
 /// its own key too (the embedded mask).
-pub(super) type PairKey = ([Option<u64>; 4], u8, bool);
+pub(super) type PairKey = ([Option<u64>; 4], u8, bool, bool);
+
+fn mesh_alone(of: &Pipeline, quad: bool) -> bool {
+    of.mesh.is_some()
+        && of.form == 0
+        && !quad
+        && of.pixel.is_none()
+        && of.graphics.as_ref().is_some_and(|g| g.topology != TOPOLOGY_RECTANGLES)
+}
 
 pub(super) fn pair_key(of: &Pipeline, quad: bool) -> PairKey {
-    ([of.compute, of.mesh, of.vertex, of.pixel], of.form, quad)
+    ([of.compute, of.mesh, of.vertex, of.pixel], of.form, quad, mesh_alone(of, quad))
 }
 
 struct Resolved {
@@ -1848,7 +1856,9 @@ impl Scan {
         let description = with_key_of(of, quad, s.listed(of), |key| compiled::name(NAMELESS, key));
         let (layout, rectangles, base) = s.parts(of, quad, &pair.programs, Some(description))?;
         let (name, _) = Recipe::variant_of(base, rectangles, &pair.first, pair.pixel.as_deref(), pair.trims, Some(&pair));
-        let alternate = pair.alternate.as_ref().map(|code| compiled::name(name, mark(code))).filter(|&key| layout.lasting && compiled.has(key));
+        let alternate = pair.alternate.as_ref().map(|code| compiled::name(name, mark(code))).filter(|&key| {
+            layout.lasting && prefer_alternate(&pair.first, name, key, Some(compiled), s.broken.get())
+        });
         let name = alternate.unwrap_or(name);
         let missing = Recipe::missing_for(layout.lasting, name, compiled, s.finished.get(), s.broken.get());
         Ok((missing != Missing::Nothing).then(|| Prepared {
@@ -1886,7 +1896,7 @@ impl Prepared {
             if matches!(missing, Missing::Nothing | Missing::Never) {
                 return Ok(false);
             }
-            begins(*asked.get_or_insert(name), &pair.programs);
+            begins(if pair.first.position_only() { name } else { *asked.get_or_insert(name) }, &pair.programs);
             recipe.keep_selected(pipelines, compiled, codes, name, missing)
         };
         if self.alternate {
@@ -1944,6 +1954,8 @@ struct Programs {
     pixel: Pixel,
     /// Whether they are asked for as they run as a rule: only then may they be packed.
     usual: bool,
+    /// There is no pixel, amplification or geometry stage behind this MS.
+    mesh_alone: bool,
 }
 
 /// The scheduling estimate for a seed without a scan ticket. A changed swap
@@ -1996,7 +2008,7 @@ impl Programs {
             None if quad => Pixel::MaskAlone,
             None => Pixel::None,
         };
-        Ok(Self { first: shader(stage, hash)?, pixel, usual: p.form == 0 })
+        Ok(Self { first: shader(stage, hash)?, pixel, usual: p.form == 0, mesh_alone: mesh_alone(p, quad) })
     }
 
     fn trims(&self, first: &[u8], pixel: Option<&[u8]>) -> bool {
@@ -2005,7 +2017,9 @@ impl Programs {
 
     fn alternate(&self, pack: &Pack, first: &Code, pixel: Option<&[u8]>) -> Option<Code> {
         let of = &self.first;
-        if self.usual && of.stage == Stage::Compute && !of.bindings.reno4 && pixel.is_none() && !super::parts::may_pair(Some(of.hash)) {
+        if self.mesh_alone && first.position_only() && pixel.is_none() {
+            Some(of.code.clone())
+        } else if self.usual && of.stage == Stage::Compute && !of.bindings.reno4 && pixel.is_none() && !super::parts::may_pair(Some(of.hash)) {
             pack.alternate(of.hash, of.stage, first)
         } else {
             None
@@ -2016,6 +2030,9 @@ impl Programs {
     /// more groups of the mesh program at a time ([`meshtrim`]).
     fn code(&self, pack: &Pack) -> Result<(Code, Option<Taken>), String> {
         let (first, pixel) = self.unpacked(pack)?;
+        if self.mesh_alone && let Some(mesh) = pack.depth_mesh(self.first.hash, &first) {
+            return Ok((mesh, None));
+        }
         let packed = || {
             let (Pixel::Of(of), Some(Taken::Of(pixel))) = (&self.pixel, &pixel) else { return None };
             if !self.usual || self.first.stage != Stage::Mesh || !meshtrim::packs(&first, pixel) {
@@ -2093,25 +2110,42 @@ struct Recipe {
     reserve_stream: bool,
 }
 
+/// A known bad MS-only variant must not hide a working fallback program. Its
+/// fallback key includes both digests, so a warm stock PSO never opts out of
+/// testing a fresh rewrite. Existing compute alternate behavior is unchanged.
+fn prefer_alternate(first: &Code, name: Name, other: Name, compiled: Option<&Compiled>, broken: Option<&Broken>) -> bool {
+    let cached = compiled.is_some_and(|c| c.has(other));
+    if !first.position_only() {
+        return cached;
+    }
+    let refused = |key| broken.is_some_and(|b| b.has(key));
+    !refused(other) && (refused(name) || cached && !compiled.is_some_and(|c| c.has(name)))
+}
+
 impl Recipe {
     /// Darner a16566f and cd1ef4b (GPL-3.0-or-later). Retry a refused program once, on a live device, with the same bindings.
     /// A successful alternate is remembered in the driver-specific cache under both shader digests. An old pack PSO alone must
     /// never take precedence over a newly fixed shader. Never substitute a different dispatch convention or a special form.
     fn with_code<T>(
-        &self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>,
-        mut make: impl FnMut(&[u8], Option<&[u8]>, Name, bool) -> Result<T, String>,
+        &self, shared: &Shared, compiled: Option<&Compiled>,
+        mut make: impl FnMut(&[u8], Option<&[u8]>, Name, bool, Option<bool>) -> Result<T, String>,
     ) -> Result<T, String> {
+        let (device, pack, broken) = (&shared.device, &shared.pack, shared.broken.get());
         let programs = &self.programs;
         let (first, pixel) = programs.code(pack).map_err(|why| format!("{programs}: {why}"))?;
         let pixel = pixel.as_deref();
         let (name, trims) = self.variant(&first, pixel);
         let other = programs.alternate(pack, &first, pixel).map(|code| (compiled::name(name, mark(&code)), code));
+        let depth = first.position_only();
         if let Some((key, code)) = &other
-            && self.lasting && compiled.is_some_and(|kept| kept.has(*key))
+            && self.lasting && prefer_alternate(&first, name, *key, compiled, broken)
         {
-            return make(code, None, *key, false).map_err(|why| format!("{programs}: alternate: {why}"));
+            return make(code, None, *key, false, depth.then_some(false)).map_err(|why| format!("{programs}: alternate: {why}"));
         }
-        self.retry(device, name, other.as_ref().map(|(key, code)| (*key, code)), make(&first, pixel, name, trims), |code, key| make(code, None, key, false))
+        let made = make(&first, pixel, name, trims, depth.then_some(true));
+        self.retry(device, name, other.as_ref().map(|(key, code)| (*key, code)), made, |code, key| {
+            make(code, None, key, false, depth.then_some(false))
+        })
     }
 
     fn retry<T>(&self, device: &ID3D12Device2, name: Name, other: Option<(Name, &Code)>, made: Result<T, String>,
@@ -2132,7 +2166,9 @@ impl Recipe {
         let device = &shared.device;
         let broken = shared.broken.get();
         let mut left_out = None;
-        let made = self.with_code(device, &shared.pack, shared.compiled.as_ref(), |first, pixel, name, trims| {
+        let mut depth = None;
+        let made = self.with_code(shared, shared.compiled.as_ref(), |first, pixel, name, trims, selected| {
+            depth = selected;
             // (That is no refusal: its alternate was not tried before play either, and what crashes here ends the game.)
             if self.lasting && broken.is_some_and(|b| b.has(name)) {
                 left_out = Some(name);
@@ -2164,6 +2200,9 @@ impl Recipe {
             }
             self.compile(device, first, pixel, compiled, name).map(|state| Some((state, false)))
         })?;
+        if made.is_some() && let Some(used) = depth {
+            meshtrim::depth_state(used);
+        }
         made.ok_or_else(|| format!("{}: this driver's compiler crashes on it, so it is left out ({:032x})", self.programs, left_out.unwrap_or_default()))
     }
 
@@ -2185,14 +2224,15 @@ impl Recipe {
     /// Has the driver do what is missing. `Ok(false)`: nothing was, or it never will be made.
     fn keep(&self, pipelines: &Pipelines, compiled: &Compiled, begins: &mut dyn FnMut(Name, &dyn std::fmt::Display)) -> Result<bool, String> {
         let s = &pipelines.shared;
-        // (Its alternate goes by the same name here: whichever of the two is crashed on, both are left out.)
+        // Compute alternates retain their shared crash record. A rewritten MS
+        // failing must still leave its stock fallback available on restart.
         let mut asked = None;
-        self.with_code(&s.device, &s.pack, Some(compiled), |first, pixel, name, _| {
+        self.with_code(s, Some(compiled), |first, pixel, name, _, depth| {
             let missing = self.missing(name, compiled, s.finished.get(), s.broken.get());
             if matches!(missing, Missing::Nothing | Missing::Never) {
                 return Ok(false);
             }
-            begins(*asked.get_or_insert(name), &self.programs);
+            begins(if depth.is_some() { name } else { *asked.get_or_insert(name) }, &self.programs);
             self.keep_selected(pipelines, compiled, Codes::Direct { first, pixel, trim: None }, name, missing)
         })
     }
@@ -2660,7 +2700,7 @@ pub(crate) mod tests {
                     some.iter().map(|(of, quad)| {
                         let shared = &pipelines.shared;
                         let recipe = shared.recipe(of, *quad).ok()?.1;
-                        recipe.with_code(&shared.device, &shared.pack, None, |_, _, name, _| Ok(name)).ok()
+                        recipe.with_code(shared, None, |_, _, name, _, _| Ok(name)).ok()
                     }).collect::<Vec<_>>()
                 })).collect();
                 parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
@@ -3659,6 +3699,32 @@ pub(crate) mod tests {
         eprint!("{}", String::from_utf8_lossy(&result.stderr));
         assert!(result.status.success() && stdout.contains("1 passed"), "{name}: {stdout}");
         true
+    }
+
+    #[test]
+    fn ms_only_keys_do_not_alias_stock_fallback_quad_or_pixel_variants() {
+        let src = meshtrim::tests::depth_sample();
+        let changed = meshtrim::depth_program(&src).unwrap();
+        let variant = |code: &[u8]| Recipe::variant_of(NAMELESS, Rectangles::No, code, None, false, None).0;
+        let (stock, primary) = (variant(&src), variant(&changed));
+        let fallback = compiled::name(primary, mark(&src));
+        assert!(stock != primary && primary != fallback && stock != fallback);
+        let mut p = Pipeline {
+            compute: None, vertex: None, mesh: Some(42), pixel: None, form: 0,
+            graphics: Some(depth_alone()),
+        };
+        assert!(mesh_alone(&p, false));
+        assert!(!mesh_alone(&p, true));
+        let key = pair_key(&p, false);
+        p.pixel = Some(2);
+        assert!(!mesh_alone(&p, false));
+        p.pixel = None;
+        p.form = super::super::pack::TITLES;
+        assert!(!mesh_alone(&p, false));
+        p.form = 0;
+        p.graphics.as_mut().unwrap().topology = TOPOLOGY_RECTANGLES;
+        assert!(!mesh_alone(&p, false));
+        assert_ne!(key, pair_key(&p, false));
     }
 
     #[test]

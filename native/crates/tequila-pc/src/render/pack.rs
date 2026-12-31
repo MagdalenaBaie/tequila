@@ -16,6 +16,7 @@
 //! `LARP_PC_LAYERED_GBUFFER=0` returns just the facade and the two layered surfaces of [`LAYERED`] to the pack.
 //! `LARP_PC_MESH_TWINS=0`: an embedded mesh program runs for its own hash alone, not for the others with the same code ([`Pack::twin`]).
 //! `LARP_PC_MESH_2EE0=1` opts back into the embedded `2ee026ab4e20bbd5` mesh override (off by default).
+//! `LARP_PC_NEXT_MESH=0` has mesh programs hand on all outputs even when no pixel program stands behind them.
 //!
 //! Of the forms two are of use here. [`USUAL`] is the program as it is. [`JOINED`] is one half of a pair of a mesh and a pixel program
 //! whose values between them would not fit a mesh program's output if the mesh program handed on all it can: there the usual mesh program
@@ -27,7 +28,7 @@ use std::fs::File;
 use std::ops::Deref;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Memory::{
@@ -147,6 +148,13 @@ enum Source {
     Mapped { map: Arc<Map>, at: usize, len: usize },
     Embedded(&'static [u8]),
     Renewed(&'static [u8]),
+    PositionOnly(Arc<[u8]>),
+}
+
+impl Code {
+    pub(super) fn position_only(&self) -> bool {
+        matches!(&self.0, Source::PositionOnly(_))
+    }
 }
 
 impl Deref for Code {
@@ -156,6 +164,7 @@ impl Deref for Code {
         match &self.0 {
             Source::Mapped { map, at, len } => &map.bytes()[*at..*at + *len],
             Source::Embedded(bytes) | Source::Renewed(bytes) => bytes,
+            Source::PositionOnly(bytes) => bytes,
         }
     }
 }
@@ -511,12 +520,21 @@ impl Builtins {
     fn name(&self) -> super::compiled::Name {
         use super::compiled::{NAMELESS, name};
         let twins = self.mesh_twins && self.shaders.iter().any(|s| s.stage == Stage::Mesh);
-        let named = self.shaders.iter().filter(|s| self.includes(s.hash)).fold(name(NAMELESS, super::meshtrim::version()), |of, s| {
+        let base = name(NAMELESS, super::meshtrim::version());
+        let base = if depth_enabled() { name(base, b"native MS position only 2") } else { base };
+        let named = self.shaders.iter().filter(|s| self.includes(s.hash)).fold(base, |of, s| {
             let of = name(name(of, &s.hash.to_le_bytes()), &[s.stage as u8, u8::from(s.nvidia_only)]);
             name(name(of, s.expected_binds.as_bytes()), blake3::hash(s.dxil).as_bytes())
         });
         if twins { name(named, b"mesh twins") } else { named }
     }
+}
+
+/// Whether mesh programs hand on their positions alone where no pixel program stands behind them ([`Pack::depth_mesh`]).
+/// `LARP_PC_NEXT_MESH=0`: they run as they are. NVIDIA's cards only: nobody looked at it on another.
+fn depth_enabled() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| super::dlss_inputs::says("LARP_PC_NEXT_MESH")) && super::is_nvidia() && super::meshtrim::depth_allowed()
 }
 
 /// Another name when other programs of ours run in the place of the pack's: what is compiled of those before is of no use, and the pack's file says
@@ -557,6 +575,8 @@ pub struct Pack {
     /// See [`Self::with_others`].
     others: Option<PathBuf>,
     builtins: Builtins,
+    /// Pack-local cache for depth-only MS rewrites, keyed by `(hash, dxbc_digest)` so stock and embedded sources never alias.
+    depth: Mutex<super::fast::Map<(u64, [u8; 16]), Arc<OnceLock<Option<Code>>>>>,
 }
 
 impl Pack {
@@ -578,7 +598,7 @@ impl Pack {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
         let builtins = Builtins::new(BUILTIN_NATIVE, std::env::var("LARP_PC_NATIVE_SHADERS").ok().as_deref(), super::is_nvidia());
-        Ok(Self { map: Arc::new(map), programs, others: None, builtins, enhanced: None, layers: Vec::new(), overlays: Default::default() })
+        Ok(Self { map: Arc::new(map), programs, others: None, builtins, depth: Mutex::default(), enhanced: None, layers: Vec::new(), overlays: Default::default() })
     }
 
     fn cells(len: usize) -> Box<[OnceLock<Code>]> {
@@ -633,6 +653,11 @@ impl Pack {
     /// Program `hash` of `stage`; none where the pack does not have it or its binding data does not read ([`Self::program`] says which).
     pub fn find(&self, hash: u64, stage: Stage) -> Option<Program> {
         self.program(hash, stage).ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn form(&self, hash: u64, stage: Stage, form: u8) -> Option<Program> {
+        self.second(hash, stage, form)?.ok()
     }
 
     /// [`Self::find`] with the reason.
@@ -802,6 +827,41 @@ impl Pack {
         }
         let ready = || self.native(hash, stage, NATIVE_PACKED).or_else(|| self.entry((hash, stage, PACKED)).map(|e| self.code(e)));
         self.other(hash, stage, "-packed").or_else(ready)
+    }
+
+    pub(super) fn depth_mesh(&self, hash: u64, selected: &Code) -> Option<Code> {
+        if !self.builtins.enabled || !depth_enabled() || !theirs::instead(hash) {
+            return None;
+        }
+        self.depth_of(hash, selected)
+    }
+
+    fn depth_of(&self, hash: u64, selected: &Code) -> Option<Code> {
+        match &selected.0 {
+            Source::Mapped { map, at, len } => {
+                if !Arc::ptr_eq(map, &self.map) {
+                    return None;
+                }
+                let matches_entry = |form| {
+                    self.entry((hash, Stage::Mesh, form))
+                        .is_some_and(|e| *at == e.at + e.bindings && *len == e.code)
+                };
+                if !matches_entry(USUAL) && !matches_entry(NATIVE) {
+                    return None;
+                }
+            }
+            Source::Embedded(_) => {}
+            Source::Renewed(_) | Source::PositionOnly(_) => return None,
+        }
+        let digest = *selected.strip_prefix(b"DXBC")?.first_chunk::<16>()?;
+        if digest == [0; 16] {
+            return None;
+        }
+        let slot = self.depth.lock().unwrap_or_else(PoisonError::into_inner).entry((hash, digest)).or_default().clone();
+        slot.get_or_init(|| {
+            let bytes = super::meshtrim::depth_program(selected)?;
+            Some(Code(Source::PositionOnly(bytes.into())))
+        }).clone()
     }
 
     /// Darner a16566f and cd1ef4b (GPL-3.0-or-later). On refusal use the original behind a renewed program, or a plain
@@ -1163,6 +1223,32 @@ pub(crate) mod tests {
         assert_eq!(entries(&pack("fog-new", &[(FOG_WHOLE, 3, USUAL, of(FOG_TARGETS), ours)]), FOG_WHOLE, USUAL), FOG_TARGETS);
         let mut other = Bindings::read(&of([17, 21, 22, 20, 18, 19, 23, 24, 25])).unwrap();
         assert!(!mend_fog_targets(&mut other) && other.uavs[1].1.entry == 21);
+    }
+
+    #[test]
+    fn ms_only_cache_is_per_pack_checks_the_exact_source_and_reuses_the_result() {
+        let src = super::super::meshtrim::tests::depth_sample();
+        let make = |name| pack(name, &[(42, 4, USUAL, Data::of(MESH).written(), src.clone())]);
+        let (one, other) = (make("ms-only-one"), make("ms-only-other"));
+        let stock = one.program(42, Stage::Mesh).unwrap().code;
+        let swap = other.program(42, Stage::Mesh).unwrap().code;
+        assert!(one.depth_of(42, &swap).is_none());
+        assert!(one.depth_of(42, &Code(Source::Embedded(b"swap"))).is_none());
+        let trimmed: Vec<_> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8).map(|_| s.spawn(|| one.depth_of(42, &stock).unwrap())).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        assert!(trimmed.iter().all(|c| c.position_only() && std::ptr::eq(&**c, &*trimmed[0])));
+        assert!(one.depth_of(42, &swap).is_none());
+        assert!(one.depth_of(42, &trimmed[0]).is_none());
+        assert_ne!(&*trimmed[0], &*stock);
+        assert_eq!(&*one.program(42, Stage::Mesh).unwrap().code, &*src);
+        // Embedded BUILTIN_NATIVE depth-only meshes are also eligible and cached without aliasing stock.
+        let embedded_bytes: &'static [u8] = Vec::leak(src.clone());
+        let embedded = Code(Source::Embedded(embedded_bytes));
+        let embedded_trimmed = one.depth_of(43, &embedded).unwrap();
+        assert!(embedded_trimmed.position_only());
+        assert_eq!(&*embedded_trimmed, &*trimmed[0]);
     }
 
     #[test]
