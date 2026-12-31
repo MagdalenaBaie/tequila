@@ -32,7 +32,8 @@ only; everything else is compared with what our list has.
 
 There is one main graphics context (`+0x75DEFE8` points at it) which other code of the engine borrows, one graphics and one compute context for each
 recording thread, and more for async compute: 11 in all, 9 without async compute. A recorder belongs to a context, not to a thread.
-(`LARP_PC_TRACK_SLOTS=1`, off by default: those for async compute have track slots of their own and there are up to six of them, `engine/slots.rs`.)
+(Those for async compute have track slots of their own and there are up to six of them, where seven recording threads had four, `engine/slots.rs`.
+`LARP_PC_TRACK_SLOTS=0`: the title's twelve are all there is.)
 
 Constants with nothing bound have a record of their own at `+0x75E7540` (views at `+0x75E7570` and `+0x75E7598`): an empty slot is named by
 these, never by nought.
@@ -1353,7 +1354,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_FSR_AUTO_EXPOSURE=0`, `LARP_FSR_PRE_EXPOSURE=<number>` | FSR has the engine's exposure alone; and this for what the picture was multiplied with (`fsr.rs`) |
 | `LARP_SWAP_BUFFERS=<2 to 4>` | buffers of the window (3) |
 | `LARP_XESS_ALLOW_TEARING=1` | pictures shown by Intel's library do not wait for the screen's refresh either |
-| `LARP_DRIVER_THREADS=0`, `1` | By default the driver's `D3D Background` threads stay on all slower cores (E-cores) of an Intel that has two kinds of cores and at least four slower ones; elsewhere Windows schedules them. `0` leaves them to Windows everywhere. Set `1` to restore pinning to the two highest-numbered logical processors available to the process when at least twelve are allowed (`driver.rs`). |
+| `LARP_DRIVER_THREADS=0`, `in_play`, `1` | By default the driver's `D3D Background` threads stay on all slower cores (E-cores) of an Intel that has two kinds of cores and at least four slower ones. With one kind of cores, twelve logical processors or more and a discrete card of NVIDIA's they keep to the two highest-numbered ones while the world is played, and may run anywhere in loading screens and menus. Elsewhere Windows schedules them. `0` leaves them to Windows everywhere. `in_play` asks for the second on any PC with twelve. Set `1` to restore pinning to the two highest-numbered logical processors available to the process when at least twelve are allowed (`driver.rs`). |
 | `LARP_FRAME_GENERATOR=xess` (the option `frame_generator`) | Intel makes the pictures between the engine's (`xefg.rs`): `libxess_fg.dll` and `libxell.dll` from `LARP_XESS_PATH` or the folder `xess` beside the program. The window's buffers are Intel's then, which shows the pictures at even steps itself; Reflex and Frame Warp rest, Intel's latency library is at work in their place. One picture to a frame, up to three on Intel's cards. Switched while the game runs |
 | `LARP_PRESENT_UNLOCKED=0` | the thread that shows generated pictures keeps the window's lock during a present ("Long frames") |
 | `LARP_CARD_BUSY=driver` | NVIDIA's driver is asked once a second how busy the card is, whether anybody sees it or not; otherwise the figure is our own clock's (`work.rs`) |
@@ -1404,6 +1405,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_REFLEX_FRAME_LIMIT=1` | NVIDIA's driver holds the frame limit as well, if nothing is generated; `LARP_SL_REFLEX_LIMIT=base`, `=output` or microseconds: with generated pictures too |
 | `LARP_SHARPEN_RCAS_TILE=1` | the sharpener for pictures of light reads each pixel once for a group; the same picture |
 | `LARP_NR_ENCODE_ONE_TAP=0` | the picture the neural model sees is the mean of four samples at its own size too, where they are all one pixel |
+| `LARP_PC_SLACK_SPIN_OFF=0` | the engine's workers look on for jobs also while a frame limit holds the frames, or while the update waits for the rendering anyway (`engine/slack.rs`) |
 | `LARP_PC_JOB_LOOK=0` | the engine's workers sleep at once when there is no work; so it is by itself while a mod is loaded |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_SHADER_REPLACE=0`, `LARP_SHADER_REPLACE_SKIP=<hash>,..`, `LARP_STEADY_SHADOW_EDGES=0` | the title's own programs run in the place of Tequila's: all, these, or the four of the edge of the sun's shadow (`theirs.rs`; the pack's form 82). What is then missing is compiled before play. A folder as `LARP_SHADER_REPLACE` changes nothing |

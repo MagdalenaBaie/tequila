@@ -66,6 +66,7 @@ pub mod rain;
 mod rain_range;
 mod ranges;
 mod raw_reflections;
+pub(crate) mod slack;
 mod ray_scene;
 mod record32;
 mod record_guard;
@@ -203,6 +204,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         object_room::install(base)?;
         distance_start = draw_distance::install(base, hooks)?;
         view_watch::install(base);
+        slack::install(crate::title::BUILD, base);
         // Check the ordered loop before order::install redirects its wait for deferred wakes.
         hand_over::install(base);
         order::install(base, hooks)?;

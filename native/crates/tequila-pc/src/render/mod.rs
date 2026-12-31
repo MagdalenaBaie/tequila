@@ -310,6 +310,11 @@ pub(crate) fn card_busy_always() -> bool {
     work::by_driver()
 }
 
+/// Whether frames have waited for the flip clock lately: a frame limit holds them, not the processor or the card ([`pace::capped`]).
+pub(crate) fn held_by_a_limit() -> bool {
+    pace::capped()
+}
+
 /// Where so many bytes of the game's files go that somebody wants at this address.
 pub(crate) fn landing(at: usize, bytes: usize) -> Landing {
     handles::files().map_or(Landing::There, |files| files.landing(at, bytes))

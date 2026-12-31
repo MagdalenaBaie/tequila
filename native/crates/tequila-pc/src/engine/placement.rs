@@ -331,6 +331,19 @@ pub(crate) fn slower_of_two_kinds(allowed: usize) -> Option<usize> {
     slower_ones(&topology().0, allowed as u64, &maker())
 }
 
+/// Whether all of the processors the program may use are cores of one kind, as far as Windows says (if it says nothing, they are not known to be).
+pub(crate) fn one_kind_of_cores() -> bool {
+    let mut allowed = (0usize, 0usize);
+    // SAFETY: this process, and room for both answers.
+    let said = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed.0, &mut allowed.1) } != 0;
+    said && one_kind(&topology().0, allowed.0 as u64)
+}
+
+fn one_kind(cores: &[(u8, u64)], allowed: u64) -> bool {
+    let mut kinds = cores.iter().filter(|c| c.1 & allowed != 0).map(|c| c.0);
+    kinds.next().is_some_and(|first| kinds.all(|kind| kind == first))
+}
+
 /// The thread stays on these processors.
 fn hold(thread: HANDLE, mask: usize) -> usize {
     // SAFETY: a thread of this process, and processors of its own.
@@ -628,6 +641,11 @@ mod tests {
         assert_eq!(slower_ones(&cores(0, 0, 10, 2), whole, INTEL), None);
         assert_eq!(slower_ones(&laptop, whole, b"AuthenticAMD"), None);
         assert_eq!(slower_ones(&[], whole, INTEL), None);
+        // Cores of one kind, of those the program may use.
+        assert!(one_kind(&cores(0, 0, 8, 2), whole) && one_kind(&cores(0, 0, 16, 2), whole));
+        assert!(!one_kind(&laptop, whole) && one_kind(&laptop, 0xFFF), "all of it, and the faster ones alone");
+        assert!(!one_kind(&[cores(1, 0, 4, 2), cores(0, 8, 8, 2)].concat(), whole), "another maker's smaller cores count as well");
+        assert!(!one_kind(&[], whole), "nothing is known");
     }
 
     #[test]

@@ -17,6 +17,11 @@
 //!
 //! With the default look and futex, after 15 us with no queue progress one worker per pool keeps looking for the full 30 us.
 //! Explicit polling settings take precedence. `LARP_PC_JOB_OPT=0` restores the original polls and wake scan.
+//!
+//! Where the update waits for something else than its jobs, a job found some microseconds sooner makes no frame shorter, and looking for it only takes
+//! processors from others and warms the PC. So with the default look nobody looks on while a frame limit holds the frames, or while the update has
+//! stood for the rendering in nearly all of the last frames (`slack.rs`): both queues are looked at once, and the worker sleeps.
+//! `LARP_PC_SLACK_SPIN_OFF=0` looks on all the time.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -356,6 +361,8 @@ struct State {
     looking: Alone,
     optimized: bool,
     share_tail: bool,
+    /// Nobody looks on while frames have time to spare (`LARP_PC_SLACK_SPIN_OFF`).
+    rests: bool,
     /// Only written after a quiet half-budget. The usual successful poll
     /// never has to update a shared count.
     tails: [Alone; 2],
@@ -412,6 +419,7 @@ impl State {
             looking: Alone(AtomicU32::new(0)),
             optimized: false,
             share_tail: false,
+            rests: false,
             tails: [const { Alone(AtomicU32::new(0)) }; 2],
         }
     }
@@ -425,6 +433,11 @@ impl State {
             Some(full) if ahead >= full && self.now.load(Relaxed) != LOADING => micros.min(SHORT_US),
             _ => micros,
         }
+    }
+
+    /// How long one looks, in the processor's clock: not at all once both queues were tried, where it may rest and frames have time to `spare`.
+    fn whole(&self, look: Look, spare: impl FnOnce() -> bool) -> u64 {
+        if self.rests && self.now.load(Relaxed) != LOADING && spare() { 0 } else { u64::from(look.micros) * self.ticks }
     }
 
     /// Whether anything depends on how many look on. ([`ALL`] is more than the two pools have workers.)
@@ -563,13 +576,13 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
     if ahead < look.at_once {
         // SAFETY: the engine's own, or none.
         let second = unsafe { pool.second.as_ref() };
-        let full = u64::from(look.micros) * state.ticks;
+        let full = state.whole(look, || crate::render::held_by_a_limit() || super::slack::there_is());
         // A zero first deadline samples progress only after the first miss.
         // In particular, an immediately available steal never pays for it.
         let mut most = if state.share_tail && state.now.load(Relaxed) != LOADING {
             0
         } else {
-            u64::from(state.budget(look.micros, ahead)) * state.ticks
+            full.min(u64::from(state.budget(look.micros, ahead)) * state.ticks)
         };
         let begun = ticks();
         let mut quiet = None;
@@ -707,7 +720,11 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     // (Or they sleep at a word of ours, and are woken there: then these two calls are not theirs any more.)
     let at_a_word = super::futex::install(crate::title::BUILD, base);
     state.share_tail = state.optimized && at_a_word && asked.is_none() && std::env::var_os("LARP_PC_JOB_ADAPTIVE").is_none();
-    tracing::info!(optimized = state.optimized, share_tail = state.share_tail, "the engine: job polling and wakes (LARP_PC_JOB_OPT)");
+    state.rests = asked.is_none() && super::enabled("LARP_PC_SLACK_SPIN_OFF");
+    tracing::info!(
+        optimized = state.optimized, share_tail = state.share_tail, rests = state.rests,
+        "the engine: job polling and wakes (LARP_PC_JOB_OPT, LARP_PC_SLACK_SPIN_OFF)"
+    );
     let _ = STATE.set(state);
     // (With a mod: it may change these places itself.)
     if asked.is_some_and(|v| v.trim() == "0") {
@@ -1096,6 +1113,18 @@ mod tests {
         }
         samples.sort_unstable();
         println!("opt={} linked steal including publish/reset {:.2} ns", state.optimized, samples[4] as f64 / 100_000.0);
+    }
+
+    #[test]
+    fn nobody_looks_on_where_frames_have_time_to_spare() {
+        let mut state = State::new(0, vec![USUAL]);
+        let usual = u64::from(USUAL.micros) * state.ticks;
+        state.now.store(0, Relaxed);
+        assert_eq!(state.whole(USUAL, || panic!("LARP_PC_SLACK_SPIN_OFF=0 does not ask")), usual);
+        state.rests = true;
+        assert_eq!([false, true].map(|spare| state.whole(USUAL, || spare)), [usual, 0]);
+        state.now.store(LOADING, Relaxed);
+        assert_eq!(state.whole(USUAL, || panic!("nor does anybody while the game loads")), usual);
     }
 
     #[test]

@@ -824,6 +824,7 @@ extern "system" fn page(ctx: usize, pointer: usize, bytes: usize) -> u64 {
 extern "system" fn heaps_turn() {
     let Some(s) = STATE.get() else { return };
     super::reflex::frame_built();
+    crate::engine::slack::turned();
     larp_wide::frame();
     listening("the frame heaps' turn", |s| {
         // SAFETY: the engine's image.
