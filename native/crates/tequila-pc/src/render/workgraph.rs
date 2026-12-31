@@ -33,6 +33,7 @@ use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 use windows::core::{HSTRING, Interface, PCWSTR};
 
 use super::super::desc::Stage;
@@ -64,14 +65,39 @@ const ENTRY: &str = "GatherLauncher";
 const ARRAY: &str = "GatherClass";
 /// The register space of the samplers that stand in the nodes' local root signatures: one place for each that differs.
 const SAMPLERS: u32 = 10;
-/// The most memory a graph may want for its records, and what is kept for this one at least (what it wanted of every driver tried).
-const MOST_MEMORY: u64 = 16 << 20;
+/// What is kept for this graph's records at least, and the bounds on the cap: one 128th of the card's own memory, as drivers size the
+/// records by the card's execution units (7.4 MiB on RTX 3070, 37.9 MiB on RTX 5080), while [`Backing::new`] allocates only what is asked.
 const MEMORY: u64 = 7_798_784;
+const LEAST_RECORD_CAP: u64 = 32 << 20;
+const DEFAULT_RECORD_CAP: u64 = 64 << 20;
+const MOST_RECORD_CAP: u64 = 256 << 20;
 /// A card has so much memory of its own at least: one of 6 GB says a little less.
 const CARD: u64 = 11 << 29;
 /// What the clock calls the batch.
 const NAME: &str = "the classified gathers as a work graph";
 const MARK: u64 = 0x5747_4741_5448_4552;
+
+/// The most memory a graph may ask for its records on a card with `card_memory` bytes of dedicated memory.
+fn most_memory_for(card_memory: u64) -> u64 {
+    (card_memory >> 7).clamp(LEAST_RECORD_CAP, MOST_RECORD_CAP)
+}
+
+/// The bytes of dedicated memory of `device`'s card: the renderer's chosen card, or what DXGI says for `device` (tests without `card::make`).
+fn device_memory(device: &ID3D12Device) -> Option<u64> {
+    if let Some(chosen) = card::get() {
+        return Some(chosen.memory);
+    }
+    // SAFETY: plain DXGI queries on the device's own adapter LUID.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).ok()?;
+        Some(adapter.GetDesc1().ok()?.DedicatedVideoMemory as u64)
+    }
+}
+
+fn most_memory(device: &ID3D12Device) -> u64 {
+    device_memory(device).map_or(DEFAULT_RECORD_CAP, most_memory_for)
+}
 
 fn class(hash: u64) -> Option<usize> {
     PROGRAMS.iter().position(|&of| of == hash)
@@ -395,7 +421,7 @@ struct Backing {
 impl Backing {
     fn new(device: &ID3D12Device, bytes: u64) -> windows::core::Result<Self> {
         let bytes = bytes.max(MEMORY).next_multiple_of(64 << 10);
-        if bytes > MOST_MEMORY {
+        if bytes > most_memory(device) {
             return Err(E_OUTOFMEMORY.into());
         }
         let device: ID3D12Device10 = device.cast()?;
@@ -510,8 +536,9 @@ impl Graph {
             graphs.GetWorkGraphMemoryRequirements(index, &mut memory);
             (of.GetProgramIdentifier(&graph), graphs.GetNumNodes(index), graphs.GetEntrypointIndex(index, D3D12_NODE_ID { Name: PCWSTR(entry.as_ptr()), ArrayIndex: 0 }))
         };
-        if nodes != CLASSES as u32 + 2 || entry == u32::MAX || memory.MinSizeInBytes > MOST_MEMORY {
-            return Err(format!("a graph of {nodes} nodes that wants {} bytes", memory.MinSizeInBytes));
+        let cap = most_memory(device);
+        if nodes != CLASSES as u32 + 2 || entry == u32::MAX || memory.MinSizeInBytes > cap {
+            return Err(format!("a graph of {nodes} nodes that wants {} bytes (cap {cap})", memory.MinSizeInBytes));
         }
         let stride = leaves.iter().map(|l| l.row.bytes).max().unwrap_or(0).next_multiple_of(16).max(16);
         let _locals = locals.into_iter().map(|l| l.1).collect();
@@ -979,9 +1006,24 @@ mod tests {
         let graph = Graph::link(&gpu.device, all).unwrap();
         eprintln!("linked in {:.1?}: {} nodes, {} bytes for its records, rows of {} bytes", began.elapsed(), graph.nodes, graph.memory, graph.stride);
         assert_eq!(graph.nodes, 34);
-        assert!(graph.memory <= MEMORY && graph.stride >= widest);
+        let cap = most_memory(&gpu.device);
+        assert!(graph.memory <= cap && graph.stride >= widest);
         assert!(graph.backing(&gpu.device).is_some());
         let _ = pack;
+    }
+
+    #[test]
+    fn record_memory_cap_scales_with_dedicated_vram() {
+        assert_eq!(most_memory_for(0), LEAST_RECORD_CAP);
+        // 8 GB cards (~7.84 GiB reported) cap around 62.7 MiB while still only allocating the ~7.5 MiB requested.
+        let eight_gb = most_memory_for(8_032 << 20);
+        assert!((60 << 20..=64 << 20).contains(&eight_gb));
+        // 16 GB Blackwell (RTX 5080, 39,764,232 B requested) and 32 GB (RTX 5090) fit comfortably under their 1/128th caps.
+        let sixteen_gb = most_memory_for(16_000 << 20);
+        assert!(sixteen_gb >= 120 << 20 && sixteen_gb > 39_764_232);
+        let thirty_two_gb = most_memory_for(32_000 << 20);
+        assert!(thirty_two_gb >= 240 << 20 && thirty_two_gb <= MOST_RECORD_CAP);
+        assert_eq!(most_memory_for(128 << 30), MOST_RECORD_CAP);
     }
 
     #[test]
