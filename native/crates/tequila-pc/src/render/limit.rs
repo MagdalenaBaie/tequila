@@ -145,6 +145,39 @@ fn raised(bytes: u64, six: bool) -> u64 {
     if six && bytes >= SIX_LEAST { bytes.max(SIX_ROOM) } else { bytes }
 }
 
+/// On Windows 11 WDDM, clicking a window on another monitor slashes an unfocused 8 GB discrete card's reported DXGI budget from ~7.1-7.25 GiB down
+/// to ~6.3 GiB (~78% non-foreground quota) even when >7 GiB of physical VRAM is free and Windows has evicted 0 MiB (`strayed::known() < WORTH_A_WORD`).
+/// While no memory of ours lies outside the card and no allocation was refused, keep the settled foreground floor (`7,063 MiB`) so `space.rs` never
+/// panic-spills local heaps over PCIe on multi-monitor setups (strictly skipped on UMA / integrated GPUs). `LARP_PC_VRAM_8GB_OPT=0`: go strictly by
+/// what Windows reports when unfocused.
+const EIGHT_ROOM: u64 = 7063 << 20;
+const EIGHT_CARDS: std::ops::RangeInclusive<u64> = 7680 << 20..=8704 << 20;
+const EIGHT_LEAST: u64 = 5888 << 20;
+
+fn eligible_8gb(memory: u64, uma: bool, refused: bool, is_calm: bool) -> bool {
+    !uma && !refused && is_calm && EIGHT_CARDS.contains(&memory)
+}
+
+fn eight() -> bool {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    static WINE: OnceLock<bool> = OnceLock::new();
+    static UMA: OnceLock<bool> = OnceLock::new();
+    static UNTIL: AtomicU64 = AtomicU64::new(0);
+    let Some(card) = super::card::get() else { return false };
+    if !EIGHT_CARDS.contains(&card.memory) || !trims().tune_8gb || !trims().unfocused_8gb {
+        return false;
+    }
+    if *WINE.get_or_init(crate::panels::f1::base::rig::on_wine) || *UMA.get_or_init(super::card::is_uma) {
+        return false;
+    }
+    let is_calm = calm(super::strayed::known(), BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64, &UNTIL);
+    eligible_8gb(card.memory, false, super::card::refused(), is_calm)
+}
+
+fn raised_8gb(bytes: u64, eight: bool) -> u64 {
+    if eight && bytes >= EIGHT_LEAST { bytes.max(EIGHT_ROOM) } else { bytes }
+}
+
 /// So much of `room` is left free, or memory is short; with generated pictures more, for caches only.
 pub(super) fn margin(room: u64, fg: bool) -> u64 {
     margin_of(fg, (SIX_LEAST..=SIX_ROOM).contains(&room) && six())
@@ -242,6 +275,7 @@ pub(super) fn pressure() -> Pressure {
 pub(super) struct Trims {
     pub tune_6gb: bool,
     pub tune_8gb: bool,
+    pub unfocused_8gb: bool,
     pub cache: bool,
     pub burst: bool,
     pub heaps: bool,
@@ -257,6 +291,7 @@ pub(super) fn trims() -> &'static Trims {
         Trims {
             tune_6gb: on("LARP_PC_VRAM_6GB_OPT"),
             tune_8gb: on("LARP_PC_8GB_TUNE"),
+            unfocused_8gb: on("LARP_PC_VRAM_8GB_OPT"),
             cache: on("LARP_PC_VRAM_CACHE"),
             burst: on("LARP_PC_VRAM_BURST"),
             heaps: on("LARP_PC_VRAM_HEAPS"),
@@ -295,7 +330,18 @@ pub(crate) fn of(bytes: u64) -> u64 {
             tracing::info!("PC renderer: a card of 6 GB: Windows gives {} MiB, the game goes by {} (LARP_PC_VRAM_6GB_OPT=0: by what Windows gives)", bytes >> 20, whole >> 20);
         });
     }
-    capped(whole)
+    let whole8 = raised_8gb(whole, eight());
+    if whole8 > whole {
+        static SAID8: Once = Once::new();
+        SAID8.call_once(|| {
+            tracing::info!(
+                "PC renderer: a card of 8 GB: Windows gives {} MiB while unfocused, the game goes by {} while 0 MiB is evicted (LARP_PC_VRAM_8GB_OPT=0: by what Windows gives)",
+                whole >> 20,
+                whole8 >> 20,
+            );
+        });
+    }
+    capped(whole8)
 }
 
 fn capped(bytes: u64) -> u64 {
@@ -519,6 +565,28 @@ mod tests {
         }
         for mib in [5152, 7131, 7400, 11_147, 15_000] {
             assert_eq!(raised(mib * MIB, false), mib * MIB);
+        }
+    }
+
+    #[test]
+    fn only_a_calm_discrete_card_of_8_gb_ignores_unfocused_6300_mib_cap() {
+        const MIB: u64 = 1 << 20;
+        assert!([7899, 8018, 8188, 8192].iter().all(|mib| EIGHT_CARDS.contains(&(mib * MIB))));
+        assert!([4096, 6144, 10_240, 12_282, 16_048].iter().all(|mib| !EIGHT_CARDS.contains(&(mib * MIB))));
+        // Strictly skips UMA / integrated GPUs, refused allocations, and non-calm cards.
+        assert!(eligible_8gb(8018 * MIB, false, false, true));
+        assert!(!eligible_8gb(8018 * MIB, true, false, true));
+        assert!(!eligible_8gb(8018 * MIB, false, true, true));
+        assert!(!eligible_8gb(8018 * MIB, false, false, false));
+        assert!(!eligible_8gb(6144 * MIB, false, false, true));
+        assert_eq!(raised_8gb(6309 * MIB, true), 7063 * MIB);
+        assert_eq!(raised_8gb(6354 * MIB, true), 7063 * MIB);
+        // Foreground budgets >= 7063 MiB, genuine heavy-app starvation < 5888 MiB, or disabled/evicting states pass through unchanged.
+        for mib in [7073, 7249, 8018, 5500, 3000, 0] {
+            assert_eq!(raised_8gb(mib * MIB, true), mib * MIB);
+        }
+        for mib in [6309, 7073, 7249] {
+            assert_eq!(raised_8gb(mib * MIB, false), mib * MIB);
         }
     }
 

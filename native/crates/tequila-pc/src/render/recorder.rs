@@ -1216,6 +1216,12 @@ pub(crate) struct Recorder {
     apart: Vec<Vec<structures::Build>>,
     /// The copies programs read in place of textures, and which state of them this is ([`overlap::known_since`]).
     known: (u64, Arc<overlap::Known>),
+    /// `Order::Note` writes deferred while our D3D12 list stays open (`LARP_PC_NO_NOTE_SPLIT`),
+    /// drained strictly after `Order::Run(L)` inside `close()`.
+    pending_notes: Vec<(u64, u32)>,
+    /// `+0x50403a0` rotated the engine list token while our D3D12 list stayed open
+    /// (`LARP_PC_NO_MARKER_SPLIT`). Refreshed at the top of both `begin()` and `close()`.
+    split_pending: bool,
 }
 
 /// Reads a `T` of the context.
@@ -1408,6 +1414,8 @@ impl Recorder {
             spare: Default::default(),
             apart: Vec::new(),
             known: Default::default(),
+            pending_notes: Vec::new(),
+            split_pending: false,
         })
     }
 
@@ -1480,6 +1488,69 @@ impl Recorder {
         commands(&self.open, None).cloned()
     }
 
+    /// Refreshes `self.token` from `[self.block + block::LIST]` after a skipped `+0x50403a0` pass-marker
+    /// split. Invoked at the top of both `begin()` and `close()` so job-tail splits with zero
+    /// subsequent draws still attach `Order::Run(L)` and `pending_notes` to the fresh engine list token.
+    #[inline]
+    unsafe fn refresh_split_token(&mut self) {
+        if self.split_pending {
+            self.split_pending = false;
+            // SAFETY: this thread owns the context and its engine command-list block.
+            let cur = unsafe { get::<usize>(self.block + block::LIST) };
+            if cur != 0 {
+                self.token = cur;
+            }
+        }
+    }
+
+    /// Whether an open graphics list can safely remain open across a `+0x50403a0` pass-marker split.
+    /// Rejects compute queues, listing mode, pending async BLAS builds, and overlap copy-only lists.
+    pub(crate) fn can_skip_marker_split(&mut self) -> bool {
+        if self.compute_queue || listing::on() || !self.apart.is_empty() || self.open.is_none() {
+            return false;
+        }
+        if overlap::live() && self.is_all(false) {
+            return false;
+        }
+        // SAFETY: this thread owns the context and its engine command-list block.
+        unsafe {
+            self.refresh_split_token();
+            get::<usize>(self.block + block::LIST) == self.token
+        }
+    }
+
+    /// Records that `+0x50403a0` closed the previous engine token and allocated a fresh one while our D3D12 list
+    /// remained open.
+    pub(crate) fn note_engine_split(&mut self) {
+        self.split_pending = true;
+    }
+
+    /// Buffers an `Order::Note` while our D3D12 list stays open on `token`, or forwards it directly
+    /// to `List::at(token)` when no matching list is open.
+    pub(crate) fn writes_note(&mut self, token: usize, address: u64, value: u32) {
+        // SAFETY: this thread owns the context and its engine command-list block.
+        unsafe { self.refresh_split_token() };
+        if self.open.is_some() && token == self.token {
+            self.pending_notes.push((address, value));
+        } else if let Some(list) = unsafe { super::objects::List::at(token) } {
+            list.put(super::submit::Order::Note { address, value });
+        }
+    }
+
+    /// Emits deferred `Order::Note`s onto `self.token` strictly after `Order::Run(L)`.
+    fn drain_pending_notes(&mut self) {
+        if self.pending_notes.is_empty() {
+            return;
+        }
+        // SAFETY: `self.token` is the engine list token owned by this recorder.
+        let list = unsafe { super::objects::List::at(self.token) };
+        for (address, value) in self.pending_notes.drain(..) {
+            if let Some(list) = list {
+                list.put(super::submit::Order::Note { address, value });
+            }
+        }
+    }
+
     /// Opens a list of ours: the next thing the engine's list has its queue do ([`super::submit::Order`]). `false`: there is none to be had.
     ///
     /// # Safety
@@ -1488,6 +1559,7 @@ impl Recorder {
     #[inline]
     pub(crate) unsafe fn begin(&mut self) -> bool {
         // SAFETY: this thread owns the context and its list token.
+        unsafe { self.refresh_split_token() };
         if self.open.is_some() && unsafe { get::<usize>(self.block + block::LIST) } == self.token {
             return true;
         }
@@ -1512,6 +1584,7 @@ impl Recorder {
                 take(self.block);
             }
             self.token = get::<usize>(list);
+            self.split_pending = false;
         }
         if self.token == 0 {
             r.why("no list of the engine's to run ours in front of");
@@ -1615,6 +1688,10 @@ impl Recorder {
     }
 
     fn close(&mut self, split: bool) {
+        // Refresh a skipped `+0x50403a0` engine token before emitting `Order::Run(L)` or draining notes
+        // so job-tail splits with zero following draws never push onto the closed predecessor token.
+        // SAFETY: this thread owns the context and its engine command-list block.
+        unsafe { self.refresh_split_token() };
         let r = self.shared();
         // (The list is asked for before this one is over: without one the builds go into this one.)
         let mut apart = None;
@@ -1625,7 +1702,10 @@ impl Recorder {
                 unsafe { self.traces() };
             }
         }
-        let Some(mut open) = self.open.take() else { return };
+        let Some(mut open) = self.open.take() else {
+            self.drain_pending_notes();
+            return;
+        };
         self.end_queries(&open.list);
         // (One that goes on from another has at least to take its textures home, or to do what it did for the next.)
         let worked = self.worked || self.tracker.carried() && (!split || self.tracker.emitted());
@@ -1672,6 +1752,7 @@ impl Recorder {
                 r.lists.waste(open);
                 self.apart.clear();
                 apart.into_iter().chain(late).for_each(|open| r.lists.waste(open));
+                self.drain_pending_notes();
                 return;
             }
             self.tally.lists += 1;
@@ -1700,6 +1781,7 @@ impl Recorder {
             let _ = unsafe { open.list.Close() };
             r.lists.waste(open);
         }
+        self.drain_pending_notes();
         self.tell();
     }
 
