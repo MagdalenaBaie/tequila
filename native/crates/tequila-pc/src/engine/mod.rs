@@ -95,6 +95,7 @@ mod uploads;
 mod vehicle_lod_distances;
 mod vehfree;
 mod vehlock;
+mod title_loops;
 pub mod view_angle;
 mod view_guard;
 mod view_watch;
@@ -164,6 +165,8 @@ pub unsafe fn finish(base: usize, info: &larp_pe::ImageInfo) {
     hotspots::install_priority_scan(base, info);
     spins::install(base);
     hotspots::install(base, info);
+    // SAFETY: by contract.
+    unsafe { title_loops::install_last(crate::title::BUILD, base) };
     // (The thread this runs on is the one the program begins on.)
     placement::first();
 }
