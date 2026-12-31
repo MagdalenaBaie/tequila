@@ -7,6 +7,7 @@
 //! `LARP_PC_RECORD_OPT=0` uses the general descriptor walk for transient tables and searches each entry's overlap copies separately.
 //! `LARP_PC_RECORDER_OPT=0` restores the general transient word walk, indirect address queries and locked padding diagnostics.
 //! `LARP_PC_RECORDER_V2=0` restores the original flag, target, table and root argument walks.
+//! `LARP_PC_WORKGRAPH=0` sends the classified gathers to the card one by one where they would go as one work graph ([`workgraph`]).
 //!
 //! **Lists.** A list of ours is one of the things a list of the engine's has its queue do (its *token*: the engine goes on taking, closing and
 //! publishing those; [`super::submit`]). Before the engine puts a wait or a write into its list, ours is ended ([`Recorder::end`]): what is
@@ -363,6 +364,8 @@ pub(crate) struct Renderer {
     clear_scratch: bool,
     copy_overwrite: bool,
     prefetch_views: bool,
+    /// The work graph of the classified gathers, where the card and the pack have one ([`workgraph`]).
+    pub(super) nodes: workgraph::Graphs,
     pub(crate) lists: Arc<dyn Lists>,
     pub(crate) ends: Ends,
     uploads: Uploads,
@@ -547,6 +550,7 @@ impl Renderer {
             clear_scratch: super::dlss_inputs::says("LARP_PC_RENDER_CLEAR_SCRATCH"),
             copy_overwrite: super::dlss_inputs::says("LARP_PC_RENDER_COPY_OVERWRITE"),
             prefetch_views: prefetch_views_word(std::env::var("LARP_PC_PREFETCH_VIEWS").ok().as_deref()),
+            nodes: Default::default(),
             lists,
             ends: Ends::default(),
             counts: Counts::default(),
@@ -729,6 +733,7 @@ impl Renderer {
             n(&c.handed),
             n(&c.trimmed_34fb)
         ) + &self.shelf.line()
+            + &workgraph::line(self).map_or_else(String::new, |graphs| format!("; {graphs}"))
     }
 }
 
@@ -1216,6 +1221,8 @@ pub(crate) struct Recorder {
     apart: Vec<Vec<structures::Build>>,
     /// The copies programs read in place of textures, and which state of them this is ([`overlap::known_since`]).
     known: (u64, Arc<overlap::Known>),
+    /// Dispatches that wait to go to the card as one work graph ([`workgraph`]).
+    nodes: workgraph::Pending,
 }
 
 /// Reads a `T` of the context.
@@ -1341,6 +1348,8 @@ pub(crate) mod prove {
 mod keep_draws;
 #[path = "lamp_history.rs"]
 pub(super) mod lamp_history;
+#[path = "workgraph.rs"]
+pub(super) mod workgraph;
 
 impl Recorder {
     /// `compute_queue`: the context records for a compute queue.
@@ -1408,6 +1417,7 @@ impl Recorder {
             spare: Default::default(),
             apart: Vec::new(),
             known: Default::default(),
+            nodes: Default::default(),
         })
     }
 
@@ -1487,6 +1497,19 @@ impl Recorder {
     /// into it.
     #[inline]
     pub(crate) unsafe fn begin(&mut self) -> bool {
+        // SAFETY: the caller's.
+        let open = unsafe { self.begin_more() };
+        // (Whatever is recorded now comes behind the dispatches that waited for more of their kind.)
+        if self.nodes.waits() {
+            // SAFETY: the caller's.
+            unsafe { self.run_nodes() };
+        }
+        open
+    }
+
+    /// [`Self::begin`] for a dispatch, which may be one more of those that wait to go to the card together ([`workgraph`]).
+    #[inline]
+    unsafe fn begin_more(&mut self) -> bool {
         // SAFETY: this thread owns the context and its list token.
         if self.open.is_some() && unsafe { get::<usize>(self.block + block::LIST) } == self.token {
             return true;
@@ -1545,6 +1568,7 @@ impl Recorder {
         self.checked = None;
         self.reset_list_state();
         self.runs.clear();
+        self.nodes.open_list();
         self.beside.clear();
         self.longer.clear();
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
@@ -1574,6 +1598,10 @@ impl Recorder {
     /// list has set by them, is made anew for what comes.
     #[cold]
     fn views_turned(&mut self) {
+        if self.nodes.waits() {
+            // SAFETY: our context, on its thread: what waits was put together with the views as they were.
+            unsafe { self.run_nodes() };
+        }
         self.went = self.r.views.went();
         self.forget_copies();
         self.runs.clear();
@@ -1615,6 +1643,10 @@ impl Recorder {
     }
 
     fn close(&mut self, split: bool) {
+        if self.nodes.waits() {
+            // SAFETY: our context, on its thread, as for every end.
+            unsafe { self.run_nodes() };
+        }
         let r = self.shared();
         // (The list is asked for before this one is over: without one the builds go into this one.)
         let mut apart = None;
@@ -2012,6 +2044,10 @@ impl Recorder {
     }
 
     unsafe fn drain_barriers(&mut self) {
+        if self.nodes.waits() {
+            // SAFETY: the caller's. What the engine says now, it says behind the dispatches that wait.
+            unsafe { self.run_nodes() };
+        }
         // (What was written down came before any barrier that waits now.)
         let mut said = if self.r.fast {
             let mut said = std::mem::take(&mut self.barrier_storage);
@@ -2357,7 +2393,7 @@ impl Recorder {
     pub(crate) unsafe fn dispatch(&mut self, groups: [u32; 3], indirect: Option<u64>) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if !self.begin() {
+            if !self.begin_more() {
                 return;
             }
             let pipe = if self.compute_queue { Pipe::Async } else { Pipe::Compute };
@@ -2399,6 +2435,16 @@ impl Recorder {
                     None => self.first_word = None,
                 }
             }
+            let hash = self.hashes()[0];
+            // One of the classified gathers waits for the others, where they go as one work graph; anything else goes behind them.
+            if let (Some(of), Some(address)) = (hash, indirect)
+                && self.gather(pipe, made, of, address)
+            {
+                return;
+            }
+            if self.nodes.waits() {
+                self.run_nodes();
+            }
             let held = if self.opt2 { None } else { self.list() };
             let list = held.as_ref();
             if trail::on()
@@ -2409,7 +2455,6 @@ impl Recorder {
             if clock::running().is_some() || crash::on() {
                 self.mark_dispatch(object);
             }
-            let hash = self.hashes()[0];
             if indirect.is_some() && hash.is_some_and(raw_shadows::lamp_trace) && lamp_fence_enabled() {
                 // Both stages are legal on a compute queue. Queue this before either
                 // emit_said below, including when no cutting is needed.
@@ -3335,6 +3380,11 @@ impl Recorder {
 
     #[inline]
     fn set(&mut self, list: Commands<'_>, n: usize, param: u32, kind: Kind, value: u64) {
+        // (Arguments for a row of a work graph's table are kept, not set.)
+        if self.nodes.silent {
+            self.sets[n].changed(param, value);
+            return;
+        }
         self.sets[n].set(|| commands(&self.open, list), n, param, kind, value, self.static_cbv);
     }
 
@@ -4124,6 +4174,10 @@ impl Recorder {
             }
             match w.at {
                 WordsAt::Constants { param } => {
+                    if self.nodes.silent {
+                        let _ = self.sets[n].block(param, words);
+                        return;
+                    }
                     if self.dedup && matches!(self.sets[n].block(param, words), Some((_, true))) {
                         return;
                     }

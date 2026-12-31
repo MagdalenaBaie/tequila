@@ -1490,6 +1490,10 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
     state[3] = state[3].wrapping_add(d);
 }
 
+/// (It changes finished programs as this does: a compute program becomes a node of a work graph.)
+#[path = "workgraph_dxil.rs"]
+pub(super) mod workgraph_dxil;
+
 #[cfg(test)]
 mod tests {
     use super::*;

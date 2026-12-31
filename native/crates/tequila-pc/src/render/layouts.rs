@@ -1373,6 +1373,12 @@ impl Tracker {
         }
     }
 
+    /// Whether [`Self::emit_said`] has anything to put in front of a draw or dispatch.
+    #[inline]
+    pub(crate) fn has_said(&self) -> bool {
+        !self.pending.changes.is_empty() || !self.waits.none()
+    }
+
     /// The same in front of a draw or dispatch of the engine's: what waits is what it said.
     pub(crate) fn emit_said(&mut self, list: &ID3D12GraphicsCommandList7) {
         if self.pending.changes.is_empty() && self.waits.none() {
