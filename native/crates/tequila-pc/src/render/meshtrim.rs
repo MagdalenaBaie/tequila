@@ -179,10 +179,27 @@ fn asked_pack(value: &str) -> u32 {
     }
 }
 
+fn pack_below() -> u32 {
+    static BELOW: OnceLock<u32> = OnceLock::new();
+    *BELOW.get_or_init(|| wanted_pack("LARP_MESH_PACK"))
+}
+
+fn pack_tag(below: u32) -> &'static [u8] {
+    match below {
+        0 => b"",
+        ENOUGH => b"mesh pack 1",
+        _ => b"mesh pack all",
+    }
+}
+
+/// Part of what a preparation goes by: packed pairs have other names ([`super::pipelines`]), and without the switch nothing is added.
+pub(super) fn pack_named() -> &'static [u8] {
+    if says_vertices() { b"" } else { pack_tag(pack_below()) }
+}
+
 /// Whether a pair has so little room that its packed form is worth a look. `LARP_MESH_PACK` is off by default (`1`/`on`/`true` enables below [`ENOUGH`], `all` enables every pair).
 pub(super) fn packs(mesh: &[u8], pixel: &[u8]) -> bool {
-    static BELOW: OnceLock<u32> = OnceLock::new();
-    let below = *BELOW.get_or_init(|| wanted_pack("LARP_MESH_PACK"));
+    let below = pack_below();
     below != 0 && !says_vertices() && room(mesh, pixel).is_some_and(|room| room < below)
 }
 
@@ -2081,6 +2098,7 @@ mod tests {
             ["", "0", "off", "false", "1", " on ", "TRUE", "all"].map(asked_pack),
             [0, 0, 0, 0, ENOUGH, ENOUGH, ENOUGH, u32::MAX]
         );
+        assert_eq!([0, ENOUGH, u32::MAX].map(pack_tag), [b"".as_slice(), b"mesh pack 1", b"mesh pack all"]);
     }
 
     #[test]

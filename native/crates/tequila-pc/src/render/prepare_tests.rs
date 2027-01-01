@@ -18,14 +18,17 @@ fn as_many_compile_as_there_is_memory_for() {
 
 #[test]
 fn a_preparation_goes_by_our_own_programs_and_lists() {
-    let of = goes_by(b"a card", "0123:7", false);
+    let of = goes_by(b"a card", "0123:7", false, b"");
     let has = |part: &[u8]| of.windows(part.len()).any(|w| w == part);
     assert!(of.starts_with(b"a card") && has(OFTEN) && has(created::MET) && has(b"0123:7"));
     assert!(has(&super::super::pack::ours().to_le_bytes()), "a version with other programs of its own prepares again");
     assert!(has(&super::super::renewed::named().to_le_bytes()), "and one with newer programs, or another choice of them");
     assert_eq!(has(b"static aniso 16"), super::super::samplers::programs_finer(), "other samplers in programs are other pipelines");
-    let listed = goes_by(b"a card", "0123:7", true);
+    let listed = goes_by(b"a card", "0123:7", true, b"");
     assert!(listed.starts_with(&of) && listed.len() > of.len(), "shadows kept without their depth bias have other names");
+    let packed = goes_by(b"a card", "0123:7", false, b"mesh pack 1");
+    let packed_all = goes_by(b"a card", "0123:7", false, b"mesh pack all");
+    assert!(packed.starts_with(&of) && packed.len() > of.len() && packed_all != packed, "packed mesh pairs have other names");
 }
 
 #[test]
@@ -101,8 +104,9 @@ fn each_choice_of_the_players_has_a_marker_of_its_own() {
     std::fs::create_dir_all(&folder).unwrap();
     let (card, other) = ([7; compiled::HEAD], [8; compiled::HEAD]);
     let list = |card: [u8; compiled::HEAD], entries: usize| std::fs::write(folder.join(compiled::LIST), [&card[..], &vec![1; 48 * entries]].concat()).unwrap();
-    let plain = |program: &str, card: &[u8], seconds: &str| Ready::new(&folder, Path::new(program), &goes_by(card, seconds, false), &[]);
-    let of = |card: [u8; compiled::HEAD], seconds: &str| plain("game.exe", &card, seconds).choices(seconds, card);
+    let plain = |program: &str, card: &[u8], seconds: &str, pack: &[u8]| Ready::new(&folder, Path::new(program), &goes_by(card, seconds, false, pack), &[]);
+    let of = |card: [u8; compiled::HEAD], seconds: &str| plain("game.exe", &card, seconds, b"").choices(seconds, b"", card);
+    let of_pack = |card: [u8; compiled::HEAD], pack: &[u8]| plain("game.exe", &card, "", pack).choices("", pack, card);
     let start = |ready: &Ready| {
         let state = ready.check();
         if state == Missing {
@@ -115,15 +119,17 @@ fn each_choice_of_the_players_has_a_marker_of_its_own() {
     // There and back: each is looked at once.
     let states = ["", "0123:80", "", "0123:80", ""].map(|seconds| start(&of(card, seconds)));
     assert_eq!(states, [Missing, Missing, WithoutWindowsCache, WithoutWindowsCache, WithoutWindowsCache]);
+    let pack_states = [b"".as_slice(), b"mesh pack 1", b"mesh pack all", b"", b"mesh pack 1"].map(|pack| start(&of_pack(card, pack)));
+    assert_eq!(pack_states, [WithoutWindowsCache, Missing, Missing, WithoutWindowsCache, WithoutWindowsCache]);
     // As it was before, with one marker, every change is.
-    assert_eq!(["", "0123:80", "", "0123:80"].map(|seconds| start(&plain("game.exe", &card, seconds))), [Missing; 4]);
+    assert_eq!(["", "0123:80", "", "0123:80"].map(|seconds| start(&plain("game.exe", &card, seconds, b""))), [Missing; 4]);
     // Some of what is kept was lost: what one choice compiles anew does not speak for the other, however long the list is then.
     list(card, 3);
     assert_eq!(start(&of(card, "")), Missing);
     list(card, 9);
-    assert_eq!((start(&of(card, "")), of(card, "0123:80").check()), (WithoutWindowsCache, Missing));
+    assert_eq!((start(&of(card, "")), of(card, "0123:80").check(), of_pack(card, b"mesh pack 1").check()), (WithoutWindowsCache, Missing, Missing));
     // Another driver's start takes away what the first one's say, the one marker of before too: the files are begun anew behind it.
-    let before = plain("game.exe", &card, "0123:80");
+    let before = plain("game.exe", &card, "0123:80", b"");
     start(&before);
     assert_eq!((before.check(), of(card, "").check()), (WithoutWindowsCache, WithoutWindowsCache));
     of(other, "").no_longer();
@@ -135,7 +141,7 @@ fn each_choice_of_the_players_has_a_marker_of_its_own() {
     assert_eq!(of(card, "").check(), Missing);
     assert_eq!((start(&of(other, "")), start(&of(other, ""))), (Missing, WithoutWindowsCache));
     // The same choices of a program at another path, whose marker stays when this one's go.
-    let elsewhere = plain("other.exe", &other, "").choices("", other);
+    let elsewhere = plain("other.exe", &other, "", b"").choices("", b"", other);
     assert_eq!(start(&elsewhere), Missing);
     of(other, "").no_longer();
     assert_eq!((of(other, "").check(), elsewhere.check()), (Missing, WithoutWindowsCache));

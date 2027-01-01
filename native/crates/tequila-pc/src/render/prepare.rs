@@ -194,9 +194,10 @@ impl Ready {
     ///
     /// Such a marker may be older than the files beside it, which another card or driver may have begun anew meanwhile. So the list has to be of `card`
     /// too. (Without `LARP_PC_WARM_OPT` there is one marker, and the last start's is the only one.)
-    fn choices(self, seconds: &str, card: [u8; compiled::HEAD]) -> Ready {
+    fn choices(self, seconds: &str, pack: &[u8], card: [u8; compiled::HEAD]) -> Ready {
         let stem = self.file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let choices = compiled::name(NAMELESS, seconds.as_bytes()) as u64;
+        let choices = compiled::name(NAMELESS, seconds.as_bytes());
+        let choices = if pack.is_empty() { choices } else { compiled::name(compiled::name(choices, &[0]), pack) } as u64;
         Ready { file: self.folder.join(format!("{stem}-{choices:016x}.bin")), card: Some(card), ..self }
     }
 
@@ -513,12 +514,12 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
     // (Why there is no card to name is said where what is kept is opened.)
     let Ok(head) = compiled::card(device) else { return (Came::Unknown, false) };
     let Ok(program) = std::env::current_exe() else { return (Came::Unknown, false) };
-    let seconds = seconds();
+    let (seconds, pack) = (seconds(), super::meshtrim::pack_named());
     // (Before what it goes by is put together: programs that crashed in an earlier run have others in their place, which may not be compiled yet.)
     theirs::crashed_on(&broken::Broken::open(&folder, &head));
-    let mut ready = Ready::new(&folder, &program, &goes_by(&head, &seconds, super::list_bias::on(device)), &depends(places));
+    let mut ready = Ready::new(&folder, &program, &goes_by(&head, &seconds, super::list_bias::on(device), pack), &depends(places));
     if super::dlss_inputs::says(WARM) {
-        ready = ready.choices(&seconds, head);
+        ready = ready.choices(&seconds, pack, head);
     }
     let state = ready.check();
     if std::env::var(LOOKS).is_ok_and(|v| v.trim() == "0") {
@@ -755,13 +756,13 @@ fn named_in(seconds: &str) -> impl Iterator<Item = Wanted> {
 
 /// What of this program and the player's choices a preparation goes by, besides the files ([`depends`]). A new version of Tequila has other programs of
 /// its own and other lists: without those here it would take the last one's preparation for whole, and compile them in the middle of play.
-/// `list_bias`: shadows are kept without their depth bias, under other names ([`super::list_bias`]).
-fn goes_by(head: &[u8], seconds: &str, list_bias: bool) -> Vec<u8> {
+/// `list_bias`: shadows are kept without their depth bias, under other names ([`super::list_bias`]). `pack`: packed mesh pairs ([`super::meshtrim::pack_named`]).
+fn goes_by(head: &[u8], seconds: &str, list_bias: bool, pack: &[u8]) -> Vec<u8> {
     let (ours, renewed) = (super::pack::ours().to_le_bytes(), super::renewed::named().to_le_bytes());
-    // (Pipelines with other samplers have other names. Without the choice nothing is added: that preparation is whole already.)
+    // (Pipelines with other samplers or packed mesh outputs have other names. Without the choice nothing is added: that preparation is whole already.)
     let aniso: &[u8] = if super::samplers::programs_finer() { b"static aniso 16" } else { b"" };
     let bias: &[u8] = if list_bias { b"list bias 1" } else { b"" };
-    [head, OFTEN, created::MET, &ours, &renewed, seconds.as_bytes(), theirs::named().as_bytes(), aniso, bias].concat()
+    [head, OFTEN, created::MET, &ours, &renewed, seconds.as_bytes(), theirs::named().as_bytes(), aniso, bias, pack].concat()
 }
 
 /// What was met on other drives ([`created::met`]) and this pack has the programs of.
